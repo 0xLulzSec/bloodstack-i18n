@@ -1,0 +1,10 @@
+{
+  "hello": "Hello, {name}!",
+  "cart": {
+    "items": {
+      "one": "{count} item in your cart",
+      "other": "{count} items in your cart"
+    }
+  },
+  "only_en": "Only in English"
+}

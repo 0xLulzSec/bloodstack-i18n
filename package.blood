@@ -1,0 +1,6 @@
+Package {
+    name: "bloodstack_i18n"
+    version: "0.1.0"
+    entry: "bloodstack_i18n.main"
+    caps: [.Stdio]
+}

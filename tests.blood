@@ -1,0 +1,250 @@
+namespace bloodstack_i18n
+
+fn sample() -> Translator {
+    let t = Translator.new("en-US")
+    let en = t.add_json("en-US", "{\"hello\": \"Hello, {name}!\", \"cart\": {\"items\": {\"one\": \"{count} item\", \"other\": \"{count} items\"}}, \"only_en\": \"Only in English\", \"bye\": \"Goodbye\"}")
+    assert en is .Ok(5)
+    let id = t.add_json("id", "{\"hello\": \"Halo, {name}!\", \"cart\": {\"items\": {\"other\": \"{count} barang\"}}}")
+    assert id is .Ok(2)
+    t
+}
+
+test "normalize locale" {
+    assert normalize_locale("ID_id") == "id-ID"
+    assert normalize_locale("EN") == "en"
+    assert normalize_locale("zh_hant_tw") == "zh-Hant-TW"
+    assert normalize_locale(" id-ID ") == "id-ID"
+    assert language_of("id-ID") == "id"
+    assert region_of("id-ID") == "ID"
+    assert region_of("id") == ""
+}
+
+test "fallback chain order" {
+    let fallbacks = Vec.new<str>()
+    fallbacks.push("ms-MY")
+    let chain = fallback_chain("id-ID", "en-US", fallbacks)
+    assert std.text.join(chain, ",") == "id-ID,id,ms-MY,ms,en-US,en"
+    let plain = fallback_chain("en-US", "en-US", Vec.new<str>())
+    assert std.text.join(plain, ",") == "en-US,en"
+}
+
+test "translate walks chain to language then default" {
+    let t = sample()
+    let p = params()
+    p.insert("name", "Ana")
+    assert t.tr("id-ID", "hello", p) == "Halo, Ana!"
+    assert t.translate("id-ID", "only_en") == "Only in English"
+    assert t.translate("fr-FR", "bye") == "Goodbye"
+}
+
+test "unknown key returns key or given text" {
+    let t = sample()
+    assert t.translate("id-ID", "no.such.key") == "no.such.key"
+    assert t.translate_or("id-ID", "no.such.key", "—") == "—"
+    assert t.has_key("id-ID", "only_en")
+    assert !t.has_key("id-ID", "no.such.key")
+    assert t.has_exact("en-US", "only_en")
+    assert !t.has_exact("id-ID", "only_en")
+}
+
+test "explicit fallbacks sit between locale and default" {
+    let fallbacks = Vec.new<str>()
+    fallbacks.push("ms")
+    let t = Translator.with_fallbacks("en-US", fallbacks)
+    t.add_entry("ms", "hello", "Helo, {name}!")
+    t.add_entry("en-US", "hello", "Hello, {name}!")
+    let p = params()
+    p.insert("name", "Ana")
+    assert t.tr("id-ID", "hello", p) == "Helo, Ana!"
+}
+
+test "add entry and catalog merge" {
+    let t = Translator.new("en")
+    t.add_entry("en", "a", "A")
+    let extra = Map.new<str, str>()
+    extra.insert("b", "B")
+    extra.insert("a", "A2")
+    t.add_catalog("EN", extra)
+    assert t.translate("en", "a") == "A2"
+    assert t.translate("en", "b") == "B"
+    assert t.locales().len() == 1
+}
+
+test "json catalog flattening and escapes" {
+    let parsed = parse_catalog("{\"a\": {\"b\": \"x\\ny\"}, \"list\": [\"one\", \"two\"], \"n\": 42, \"flag\": true, \"uni\": \"\\u00e9\\ud83d\\ude00\"}")
+    assert parsed is .Ok(_)
+    let entries = match parsed { .Ok(v) => v, .Err(_) => Map.new<str, str>() }
+    assert entries.len() == 4
+    assert (entries.lookup("a.b") ?? "") == "x\ny"
+    assert (entries.lookup("list.0") ?? "") == "one"
+    assert (entries.lookup("list.1") ?? "") == "two"
+    assert (entries.lookup("uni") ?? "") == "é😀"
+}
+
+test "json catalog errors" {
+    assert parse_catalog("[1, 2]") is .Err(_)
+    assert parse_catalog("{\"a\": }") is .Err(_)
+    assert parse_catalog("{\"a\": \"x\"} extra") is .Err(_)
+    assert parse_catalog("{\"a\": \"unterminated}") is .Err(_)
+    let t = Translator.new("en")
+    assert t.add_json("en", "not json") is .Err(_)
+}
+
+test "catalog to json round trip" {
+    let t = sample()
+    let out = t.to_json("en-US")
+    assert out is .Ok(_)
+    let text = match out { .Ok(v) => v, .Err(_) => "" }
+    let back = parse_catalog(text)
+    let entries = match back { .Ok(v) => v, .Err(_) => Map.new<str, str>() }
+    assert entries.len() == 5
+    assert (entries.lookup("hello") ?? "") == "Hello, {name}!"
+    assert t.to_json("xx-YY") is .Err(_)
+}
+
+test "interpolation styles" {
+    let p = params()
+    p.insert("name", "Ana")
+    p.insert("count", "3")
+    assert interpolate("Hi {name}, {count} new", p) == "Hi Ana, 3 new"
+    assert interpolate("Hi {{ name }}", p) == "Hi Ana"
+    assert interpolate("Hi %{name}", p) == "Hi Ana"
+    assert interpolate("Hi {who}", p) == "Hi {who}"
+    assert interpolate("literal \\{name\\}", p) == "literal {name}"
+    assert interpolate("no placeholders", p) == "no placeholders"
+    assert interpolate("{name}{name}", p) == "AnaAna"
+}
+
+test "plural categories en and id" {
+    assert plural_category("en-US", 1) == "one"
+    assert plural_category("en-US", 0) == "other"
+    assert plural_category("en-US", 2) == "other"
+    assert plural_category("id-ID", 1) == "other"
+    assert plural_category("id-ID", 0) == "other"
+    assert plural_category("id-ID", 100) == "other"
+    assert plural_category_f("en", 1.5) == "other"
+    assert plural_category_f("id", 1.0) == "other"
+}
+
+test "plural categories generic rules" {
+    assert plural_category("ja", 1) == "other"
+    assert plural_category("fr", 0) == "one"
+    assert plural_category("fr", 2) == "other"
+    assert plural_category("ru", 1) == "one"
+    assert plural_category("ru", 3) == "few"
+    assert plural_category("ru", 5) == "many"
+    assert plural_category("ru", 21) == "one"
+    assert plural_category("ru", 111) == "many"
+    assert plural_category("pl", 1) == "one"
+    assert plural_category("pl", 22) == "few"
+    assert plural_category("cs", 3) == "few"
+    assert plural_category("ar", 0) == "zero"
+    assert plural_category("ar", 2) == "two"
+    assert plural_category("ar", 5) == "few"
+    assert plural_category("ar", 20) == "many"
+    assert plural_category("ar", 100) == "other"
+    assert plural_category("de", 1) == "one"
+    assert plural_category("de", 2) == "other"
+}
+
+test "plural translation" {
+    let t = sample()
+    assert t.plural("en-US", "cart.items", 1, params()) == "1 item"
+    assert t.plural("en-US", "cart.items", 2500, params()) == "2,500 items"
+    assert t.plural("id-ID", "cart.items", 1, params()) == "1 barang"
+    assert t.plural("id-ID", "cart.items", 2500, params()) == "2.500 barang"
+    let p = params()
+    p.insert("count", "many")
+    assert t.plural("en-US", "cart.items", 9, p) == "many items"
+}
+
+test "plural falls back to other then bare key" {
+    let t = Translator.new("en")
+    t.add_entry("en", "files.other", "{count} files")
+    t.add_entry("en", "plain", "{count} plain")
+    assert t.plural("en", "files", 1, params()) == "1 files"
+    assert t.plural("en", "plain", 2, params()) == "2 plain"
+    assert t.plural("en", "absent", 2, params()) == "absent"
+}
+
+test "number formatting en-US and id-ID" {
+    assert format_number("en-US", 1234567.891, 2) == "1,234,567.89"
+    assert format_number("id-ID", 1234567.891, 2) == "1.234.567,89"
+    assert format_number("en-US", 1234.5, 2) == "1,234.50"
+    assert format_number("id-ID", 1234.5, 2) == "1.234,50"
+    assert format_number("en-US", 0.005, 2) == "0.01"
+    assert format_number("en-US", -1234.5, 1) == "-1,234.5"
+    assert format_number("id-ID", -0.001, 2) == "0,00"
+    assert format_number("en-US", 42.0, 0) == "42"
+    assert format_int("en-US", 1000000) == "1,000,000"
+    assert format_int("id-ID", 1000000) == "1.000.000"
+    assert format_int("id-ID", -2500) == "-2.500"
+    assert format_percent("en-US", 0.125, 1) == "12.5%"
+    assert format_percent("id-ID", 0.125, 1) == "12,5%"
+}
+
+test "currency formatting" {
+    assert format_currency("id-ID", 1234500.0, "IDR") == "Rp1.234.500"
+    assert format_currency("en-US", 1234.5, "USD") == "$1,234.50"
+    assert format_currency("en-US", -1234.5, "usd") == "-$1,234.50"
+    assert format_currency("id-ID", 15000.0, "USD") == "$15.000,00"
+    assert format_currency("en-US", 1234.0, "JPY") == "¥1,234"
+    assert format_currency("en-US", 12.5, "XYZ") == "XYZ 12.50"
+    assert format_currency_decimals("id-ID", 1234.567, "IDR", 2) == "Rp1.234,57"
+}
+
+test "date formatting" {
+    assert format_date("en-US", 2026, 1, 5) == "01/05/2026"
+    assert format_date("id-ID", 2026, 1, 5) == "05/01/2026"
+    assert format_date_long("en-US", 2026, 1, 5) == "January 5, 2026"
+    assert format_date_long("id-ID", 2026, 1, 5) == "5 Januari 2026"
+    assert format_date_short("en-US", 2026, 8, 17) == "Aug 17, 2026"
+    assert format_date_short("id-ID", 2026, 8, 17) == "17 Agu 2026"
+    assert month_name("id-ID", 12, false) == "Desember"
+    assert month_name("en-US", 13, false) == ""
+    assert weekday_name("id-ID", 1, false) == "Senin"
+    assert weekday_name("en-US", 7, true) == "Sun"
+}
+
+test "time formatting" {
+    assert format_time("en-US", 13, 5, 9) == "1:05:09 PM"
+    assert format_time("en-US", 0, 5, 9) == "12:05:09 AM"
+    assert format_time("en-US", 12, 0, 0) == "12:00:00 PM"
+    assert format_time("id-ID", 13, 5, 9) == "13.05.09"
+    assert format_time_short("id-ID", 9, 30) == "09.30"
+    assert format_time_short("en-US", 9, 30) == "9:30 AM"
+    assert format_datetime("id-ID", 2026, 1, 5, 13, 5) == "05/01/2026 13.05"
+    assert format_datetime_long("en-US", 2026, 1, 5, 13, 5, 9) ==
+        "January 5, 2026 1:05:09 PM"
+}
+
+test "unix timestamps in UTC" {
+    assert format_unix_date("en-US", 0) == "January 1, 1970"
+    assert format_unix_date("id-ID", 0) == "1 Januari 1970"
+    assert format_unix_datetime("en-US", 0) ==
+        "Thursday, January 1, 1970 12:00:00 AM"
+    assert format_unix_datetime("id-ID", 0) ==
+        "Kamis, 1 Januari 1970 00.00.00"
+    assert format_unix_date("en-US", 1767571200) == "January 5, 2026"
+    assert format_unix_date("en-US", -86400) == "December 31, 1969"
+}
+
+test "locale negotiation" {
+    let available = Vec.new<str>()
+    available.push("en-US")
+    available.push("id-ID")
+    let wishes = Vec.new<str>()
+    wishes.push("fr-FR")
+    wishes.push("id")
+    assert negotiate(wishes, available, "en-US") == "id-ID"
+    let exact = Vec.new<str>()
+    exact.push("id-ID")
+    assert negotiate(exact, available, "en-US") == "id-ID"
+    let none = Vec.new<str>()
+    none.push("fr")
+    assert negotiate(none, available, "en-US") == "en-US"
+    assert negotiate_accept_language("fr-FR, id;q=0.9, en;q=0.5", available, "en-US") == "id-ID"
+    assert negotiate_accept_language("en-US,en;q=0.9,id;q=0.8", available, "id-ID") == "en-US"
+    assert negotiate_accept_language("id;q=0, en;q=0.5", available, "id-ID") == "en-US"
+    assert negotiate_accept_language("", available, "en-US") == "en-US"
+}

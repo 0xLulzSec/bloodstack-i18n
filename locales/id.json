@@ -1,0 +1,8 @@
+{
+  "hello": "Halo, {name}!",
+  "cart": {
+    "items": {
+      "other": "{count} barang di keranjangmu"
+    }
+  }
+}

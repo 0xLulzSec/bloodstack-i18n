@@ -1,0 +1,29 @@
+namespace bloodstack_i18n
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let t = Translator.new("en-US")
+    let en = t.add_json("en-US", "{\"hello\": \"Hello, {name}!\", \"cart\": {\"items\": {\"one\": \"{count} item in your cart\", \"other\": \"{count} items in your cart\"}}, \"only_en\": \"Only in English\"}")
+    let id = t.add_json("id-ID", "{\"hello\": \"Halo, {name}!\", \"cart\": {\"items\": {\"other\": \"{count} barang di keranjangmu\"}}}")
+    if en is .Err(msg) { std.sys.Stdio.write_out("catalog error: ${msg}\n")? }
+    if id is .Err(msg) { std.sys.Stdio.write_out("catalog error: ${msg}\n")? }
+
+    let p = params()
+    p.insert("name", "Ana")
+    std.sys.Stdio.write_out("${t.tr("id-ID", "hello", p)}\n")?
+    std.sys.Stdio.write_out("${t.tr("en-US", "hello", p)}\n")?
+    std.sys.Stdio.write_out("${t.plural("en-US", "cart.items", 1, params())}\n")?
+    std.sys.Stdio.write_out("${t.plural("en-US", "cart.items", 2500, params())}\n")?
+    std.sys.Stdio.write_out("${t.plural("id-ID", "cart.items", 2500, params())}\n")?
+    // Falls back id-ID -> id -> en-US -> en.
+    std.sys.Stdio.write_out("${t.translate("id-ID", "only_en")}\n")?
+    std.sys.Stdio.write_out("${format_currency("id-ID", 1234500.0, "IDR")}\n")?
+    std.sys.Stdio.write_out("${format_currency("en-US", 1234.5, "USD")}\n")?
+    std.sys.Stdio.write_out("${format_number("id-ID", 1234567.891, 2)}\n")?
+    std.sys.Stdio.write_out("${format_date_long("id-ID", 2026, 1, 5)}\n")?
+    std.sys.Stdio.write_out("${format_date_long("en-US", 2026, 1, 5)}\n")?
+    std.sys.Stdio.write_out("${format_unix_datetime("id-ID", 0)}\n")?
+    let available = Vec.new<str>()
+    available.push("en-US")
+    available.push("id-ID")
+    std.sys.Stdio.write_out("${negotiate_accept_language("id;q=0.9, en;q=0.5", available, "en-US")}\n")?
+}

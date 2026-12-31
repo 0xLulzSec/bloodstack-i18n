@@ -1,0 +1,1019 @@
+namespace bloodstack_i18n
+
+// bloodstack-i18n: internationalization in pure Blood.
+// Locale catalogs from JSON, fallback chains, plural categories,
+// interpolation, and number / date / currency formatting.
+
+pub struct Translator {
+    catalogs: Map<str, Map<str, str>>
+    default_locale: str
+    fallbacks: Vec<str>
+}
+
+pub fn Translator.new(default_locale: str) -> Translator {
+    Translator {
+        catalogs: Map.new<str, Map<str, str>>(),
+        default_locale: normalize_locale(default_locale),
+        fallbacks: Vec.new<str>(),
+    }
+}
+
+pub fn Translator.with_fallbacks(default_locale: str, fallbacks: Vec<str>) -> Translator {
+    let t = Translator.new(default_locale)
+    for f in fallbacks { t.add_fallback(f) }
+    t
+}
+
+pub fn Translator.set_default(mut t: Translator, locale: str) {
+    t.default_locale = normalize_locale(locale)
+}
+
+pub fn Translator.add_fallback(mut t: Translator, locale: str) {
+    let n = normalize_locale(locale)
+    if !n.is_empty() && !t.fallbacks.contains(n) { t.fallbacks.push(n) }
+}
+
+pub fn Translator.add_entry(mut t: Translator, locale: str, key: str, value: str) {
+    let loc = normalize_locale(locale)
+    let entries = t.catalogs.lookup(loc) ?? Map.new<str, str>()
+    entries.insert(key.clone(), value.clone())
+    t.catalogs.insert(loc, entries)
+}
+
+pub fn Translator.add_catalog(mut t: Translator, locale: str, entries: Map<str, str>) {
+    let loc = normalize_locale(locale)
+    let merged = t.catalogs.lookup(loc) ?? Map.new<str, str>()
+    entries.for_each({ k, v => merged.insert(k.clone(), v.clone()) })
+    t.catalogs.insert(loc, merged)
+}
+
+// Parse a JSON catalog and merge it into `locale`.
+// Returns how many entries the catalog held.
+pub fn Translator.add_json(mut t: Translator, locale: str, json: str) -> Result<u64, str> {
+    let parsed = parse_catalog(json)
+    if parsed is .Err(msg) { return .Err(msg.clone()) }
+    let entries = match parsed { .Ok(v) => v, .Err(_) => Map.new<str, str>() }
+    let count = entries.len()
+    t.add_catalog(locale, entries)
+    .Ok(count)
+}
+
+pub fn Translator.locales(t: Translator) -> Vec<str> {
+    let out = Vec.new<str>()
+    t.catalogs.for_each({ k, _v => out.push(k.clone()) })
+    out
+}
+
+pub fn Translator.chain(t: Translator, locale: str) -> Vec<str> {
+    fallback_chain(locale, t.default_locale, t.fallbacks)
+}
+
+// Exact catalog only, no chain walking.
+pub fn Translator.has_exact(t: Translator, locale: str, key: str) -> bool {
+    let entries = t.catalogs.lookup(normalize_locale(locale))
+    if entries is .None { return false }
+    (entries ?? Map.new<str, str>()).contains(key)
+}
+
+// True when any locale on the fallback chain holds `key`.
+pub fn Translator.has_key(t: Translator, locale: str, key: str) -> bool {
+    t.lookup(locale, key).is_some()
+}
+
+pub fn Translator.lookup(t: Translator, locale: str, key: str) -> Option<str> {
+    for loc in t.chain(locale) {
+        let entries = t.catalogs.lookup(loc)
+        if entries is .Some(map) {
+            let hit = map.lookup(key)
+            if hit is .Some(v) { return .Some(v.clone()) }
+        }
+    }
+    .None
+}
+
+// Translate, walking the fallback chain. A key found nowhere on the
+// chain comes back unchanged, so it stays visible in the UI.
+pub fn Translator.translate(t: Translator, locale: str, key: str) -> str {
+    t.lookup(locale, key) ?? key.clone()
+}
+
+pub fn Translator.translate_or(t: Translator, locale: str, key: str, fallback_text: str) -> str {
+    t.lookup(locale, key) ?? fallback_text.clone()
+}
+
+pub fn Translator.translate_with(t: Translator, locale: str, key: str, params: Map<str, str>) -> str {
+    interpolate(t.translate(locale, key), params)
+}
+
+// Short alias for translate_with.
+pub fn Translator.tr(t: Translator, locale: str, key: str, params: Map<str, str>) -> str {
+    t.translate_with(locale, key, params)
+}
+
+// Plural-aware translation. Catalog keys carry a category suffix:
+// "cart.items.one", "cart.items.other", and so on. The category is
+// picked from the requested locale's rules; lookup then walks the
+// chain trying "<key>.<category>", "<key>.other", then "<key>".
+// {count} is filled in automatically unless params already hold it.
+pub fn Translator.plural(t: Translator, locale: str, key: str, count: i64, params: Map<str, str>) -> str {
+    let category = plural_category(locale, count)
+    let text = t.lookup_plural(locale, key, category) ?? key.clone()
+    let filled = clone_params(params)
+    if !filled.contains("count") {
+        filled.insert("count", format_int(locale, count))
+    }
+    interpolate(text, filled)
+}
+
+fn Translator.lookup_plural(t: Translator, locale: str, key: str, category: str) -> Option<str> {
+    for loc in t.chain(locale) {
+        let entries = t.catalogs.lookup(loc)
+        if entries is .Some(map) {
+            let exact = map.lookup("${key}.${category}")
+            if exact is .Some(v) { return .Some(v.clone()) }
+            if category != "other" {
+                let other = map.lookup("${key}.other")
+                if other is .Some(v) { return .Some(v.clone()) }
+            }
+            let bare = map.lookup(key)
+            if bare is .Some(v) { return .Some(v.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn Translator.to_json(t: Translator, locale: str) -> Result<str, str> {
+    let entries = t.catalogs.lookup(normalize_locale(locale))
+    if entries is .None { return .Err("unknown locale: ${locale}") }
+    .Ok(catalog_to_json(entries ?? Map.new<str, str>()))
+}
+
+pub fn params() -> Map<str, str> { Map.new<str, str>() }
+
+fn clone_params(p: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    p.for_each({ k, v => out.insert(k.clone(), v.clone()) })
+    out
+}
+
+// ---------- locale tags ----------
+
+fn ascii_lower(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { buf.push_byte(b + 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+fn ascii_upper(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 { buf.push_byte(b - 32) } else { buf.push_byte(b) }
+        i = i + 1
+    }
+    buf.to_str() ?? s.clone()
+}
+
+// "ID_id" -> "id-ID", "zh_hant_tw" -> "zh-Hant-TW", "EN" -> "en".
+pub fn normalize_locale(locale: str) -> str {
+    let cleaned = locale.trim().replace("_", "-")
+    if cleaned.is_empty() { return "".clone() }
+    let parts = cleaned.split("-")
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    loop {
+        if i >= parts.len() { break }
+        let part = parts[i].trim()
+        if !part.is_empty() {
+            if i == 0 {
+                out.push(ascii_lower(part))
+            } else if part.len() == 2 {
+                out.push(ascii_upper(part))
+            } else if part.len() == 4 {
+                let low = ascii_lower(part)
+                let head = ascii_upper(low[0..1].clone())
+                let tail = low[1..low.len()].clone()
+                out.push("${head}${tail}")
+            } else {
+                out.push(ascii_lower(part))
+            }
+        }
+        i = i + 1
+    }
+    std.text.join(out, "-")
+}
+
+pub fn language_of(locale: str) -> str {
+    let n = normalize_locale(locale)
+    let parts = n.split("-")
+    if parts.is_empty() { return "".clone() }
+    parts[0].clone()
+}
+
+pub fn region_of(locale: str) -> str {
+    let n = normalize_locale(locale)
+    let parts = n.split("-")
+    let i: u64 = 1
+    loop {
+        if i >= parts.len() { break }
+        let part = parts[i]
+        if part.len() == 2 || part.len() == 3 { return part.clone() }
+        i = i + 1
+    }
+    "".clone()
+}
+
+fn push_unique(mut out: Vec<str>, value: str) {
+    if !value.is_empty() && !out.contains(value) { out.push(value.clone()) }
+}
+
+fn expand_into(mut out: Vec<str>, locale: str) {
+    let current = normalize_locale(locale)
+    loop {
+        if current.is_empty() { break }
+        push_unique(mut out, current)
+        let parts = current.split("-")
+        if parts.len() <= 1 { break }
+        let kept = Vec.new<str>()
+        let i: u64 = 0
+        loop {
+            if i + 1 >= parts.len() { break }
+            kept.push(parts[i].clone())
+            i = i + 1
+        }
+        current = std.text.join(kept, "-")
+    }
+}
+
+// id-ID with default en-US and fallbacks [ms-MY] walks:
+// id-ID, id, ms-MY, ms, en-US, en.
+pub fn fallback_chain(locale: str, default_locale: str, fallbacks: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    expand_into(mut out, locale)
+    for f in fallbacks { expand_into(mut out, f) }
+    expand_into(mut out, default_locale)
+    out
+}
+
+// Pick the best available locale for an ordered wish list.
+// Exact tag wins, then a shared language, then the default.
+pub fn negotiate(requested: Vec<str>, available: Vec<str>, default_locale: str) -> str {
+    let avail = Vec.new<str>()
+    for a in available { push_unique(mut avail, normalize_locale(a)) }
+    for wish in requested {
+        let w = normalize_locale(wish)
+        if w == "*" || w.is_empty() { continue }
+        if avail.contains(w) { return w }
+        let lang = language_of(w)
+        for a in avail {
+            if language_of(a) == lang { return a.clone() }
+        }
+    }
+    normalize_locale(default_locale)
+}
+
+// Same, from an Accept-Language header value, honoring q weights.
+pub fn negotiate_accept_language(header: str, available: Vec<str>, default_locale: str) -> str {
+    let scored = Vec.new<(str, f64)>()
+    for piece in header.split(",") {
+        let item = piece.trim()
+        if item.is_empty() { continue }
+        let segs = item.split(";")
+        let tag = segs[0].trim()
+        let q: f64 = 1.0
+        let i: u64 = 1
+        loop {
+            if i >= segs.len() { break }
+            let seg = segs[i].trim()
+            if seg.starts_with("q=") {
+                let parsed = try std.num.parse_f64(seg[2..seg.len()])
+                q = parsed.ok() ?? 1.0
+            }
+            i = i + 1
+        }
+        if q > 0.0 && !tag.is_empty() { scored.push((tag.clone(), q)) }
+    }
+    // Insertion sort by descending q, stable for equal weights.
+    let i: u64 = 1
+    loop {
+        if i >= scored.len() { break }
+        let j = i
+        loop {
+            if j == 0 { break }
+            if scored[j].1 <= scored[j - 1].1 { break }
+            let tmp = scored[j].clone()
+            scored[j] = scored[j - 1].clone()
+            scored[j - 1] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    let wishes = Vec.new<str>()
+    for entry in scored { wishes.push(entry.0.clone()) }
+    negotiate(wishes, available, default_locale)
+}
+
+// ---------- interpolation ----------
+
+fn find_opt(s: str, pat: str, from: u64) -> Option<u64> {
+    let r = try s.find_from(pat, from)
+    r.ok()
+}
+
+fn valid_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= name.len() { break }
+        let b = name.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) ||
+            (b >= 48 && b <= 57) || b == 95 || b == 46 || b == 45
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Fill {name}, {{ name }} and %{name} placeholders from params.
+// A placeholder with no matching param stays as written.
+// \{ and \} produce literal braces.
+pub fn interpolate(template: str, params: Map<str, str>) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    let start: u64 = 0
+    loop {
+        if i >= template.len() { break }
+        let b = template.byte(i)
+        if b == 92 && i + 1 < template.len() &&
+            (template.byte(i + 1) == 123 || template.byte(i + 1) == 125) {
+            out.push(template[start..i])
+            out.push(template[i + 1..i + 2])
+            i = i + 2
+            start = i
+            continue
+        }
+        let open_len: u64 = 0
+        let close_pat = "".clone()
+        if b == 123 && i + 1 < template.len() && template.byte(i + 1) == 123 {
+            open_len = 2
+            close_pat = "}}".clone()
+        } else if b == 37 && i + 1 < template.len() && template.byte(i + 1) == 123 {
+            open_len = 2
+            close_pat = "}".clone()
+        } else if b == 123 {
+            open_len = 1
+            close_pat = "}".clone()
+        }
+        if open_len > 0 {
+            let close = find_opt(template, close_pat, i + open_len)
+            if close is .Some(close_idx) {
+                let name = template[i + open_len..close_idx].trim()
+                if valid_name(name) {
+                    out.push(template[start..i])
+                    let value = params.lookup(name)
+                    if value is .Some(v) {
+                        out.push(v)
+                    } else {
+                        out.push(template[i..close_idx + close_pat.len()])
+                    }
+                    i = close_idx + close_pat.len()
+                    start = i
+                    continue
+                }
+            }
+        }
+        i = i + 1
+    }
+    out.push(template[start..template.len()])
+    out
+}
+
+// ---------- plural rules ----------
+
+fn abs_i64(n: i64) -> u64 {
+    if n >= 0 { n.to_u64() } else { (-(n + 1)).to_u64() + 1 }
+}
+
+fn abs_f64(v: f64) -> f64 { if v < 0.0 { 0.0 - v } else { v } }
+
+// Cardinal category: zero, one, two, few, many or other.
+// Indonesian (id) and Malay (ms) use "other" for every count.
+// English (en) uses "one" only for exactly 1. A generic one/other
+// rule covers languages without a dedicated rule below.
+pub fn plural_category(locale: str, count: i64) -> str {
+    plural_category_f(locale, count.to_f64())
+}
+
+pub fn plural_category_f(locale: str, value: f64) -> str {
+    let lang = language_of(locale)
+    let a = abs_f64(value)
+    let whole = a == a.to_i64().to_f64()
+    let n = a.to_i64()
+
+    // Languages with a single form for every count.
+    for other_only in ["id", "ms", "ja", "zh", "ko", "th", "vi", "lo", "km", "my"] {
+        if lang == other_only { return "other".clone() }
+    }
+    if lang == "ar" {
+        if !whole { return "other".clone() }
+        if n == 0 { return "zero".clone() }
+        if n == 1 { return "one".clone() }
+        if n == 2 { return "two".clone() }
+        let r = n % 100
+        if r >= 3 && r <= 10 { return "few".clone() }
+        if r >= 11 && r <= 99 { return "many".clone() }
+        return "other".clone()
+    }
+    if lang == "fr" || lang == "pt" {
+        if a >= 0.0 && a < 2.0 { return "one".clone() }
+        return "other".clone()
+    }
+    if !whole { return "other".clone() }
+    for slavic in ["ru", "uk", "be", "hr", "sr", "bs"] {
+        if lang == slavic {
+            let r10 = n % 10
+            let r100 = n % 100
+            if r10 == 1 && r100 != 11 { return "one".clone() }
+            if r10 >= 2 && r10 <= 4 && (r100 < 12 || r100 > 14) { return "few".clone() }
+            return "many".clone()
+        }
+    }
+    if lang == "pl" {
+        if n == 1 { return "one".clone() }
+        let r10 = n % 10
+        let r100 = n % 100
+        if r10 >= 2 && r10 <= 4 && (r100 < 12 || r100 > 14) { return "few".clone() }
+        return "many".clone()
+    }
+    if lang == "cs" || lang == "sk" {
+        if n == 1 { return "one".clone() }
+        if n >= 2 && n <= 4 { return "few".clone() }
+        return "other".clone()
+    }
+    if lang == "ga" {
+        if n == 1 { return "one".clone() }
+        if n == 2 { return "two".clone() }
+        if n >= 3 && n <= 6 { return "few".clone() }
+        if n >= 7 && n <= 10 { return "many".clone() }
+        return "other".clone()
+    }
+    if lang == "cy" {
+        if n == 0 { return "zero".clone() }
+        if n == 1 { return "one".clone() }
+        if n == 2 { return "two".clone() }
+        if n == 3 { return "few".clone() }
+        if n == 6 { return "many".clone() }
+        return "other".clone()
+    }
+    if lang == "ro" {
+        if n == 1 { return "one".clone() }
+        let r100 = n % 100
+        if n == 0 || (r100 >= 1 && r100 <= 19) { return "few".clone() }
+        return "other".clone()
+    }
+    if lang == "lt" {
+        let r10 = n % 10
+        let r100 = n % 100
+        if r10 == 1 && (r100 < 11 || r100 > 19) { return "one".clone() }
+        if r10 >= 2 && r10 <= 9 && (r100 < 11 || r100 > 19) { return "few".clone() }
+        return "other".clone()
+    }
+    if lang == "lv" {
+        let r10 = n % 10
+        let r100 = n % 100
+        if r10 == 0 || (r100 >= 11 && r100 <= 19) { return "zero".clone() }
+        if r10 == 1 && r100 != 11 { return "one".clone() }
+        return "other".clone()
+    }
+    // Generic rule, English included: one for exactly 1.
+    if n == 1 { "one".clone() } else { "other".clone() }
+}
+
+// ---------- number formatting ----------
+
+// (group separator, decimal separator)
+fn separators(locale: str) -> (str, str) {
+    let lang = language_of(locale)
+    for dotted in ["id", "de", "es", "it", "pt", "nl", "da", "tr", "vi"] {
+        if lang == dotted { return (".".clone(), ",".clone()) }
+    }
+    if lang == "fr" || lang == "ru" || lang == "pl" || lang == "cs" {
+        return (" ".clone(), ",".clone())
+    }
+    (",".clone(), ".".clone())
+}
+
+fn group_digits(digits: str, sep: str) -> str {
+    if digits.len() <= 3 { return digits.clone() }
+    let first = digits.len() % 3
+    let out = "".clone()
+    let i: u64 = 0
+    if first > 0 {
+        out.push(digits[0..first])
+        i = first
+    }
+    loop {
+        if i >= digits.len() { break }
+        if !out.is_empty() { out.push(sep) }
+        out.push(digits[i..i + 3])
+        i = i + 3
+    }
+    out
+}
+
+pub fn format_int(locale: str, value: i64) -> str {
+    let seps = separators(locale)
+    let grouped = group_digits("${abs_i64(value)}", seps.0)
+    if value < 0 { "-${grouped}" } else { grouped }
+}
+
+// Fixed decimals, rounded half away from zero.
+// en-US: 1234.5 with 2 decimals -> "1,234.50"
+// id-ID: 1234.5 with 2 decimals -> "1.234,50"
+pub fn format_number(locale: str, value: f64, decimals: u64) -> str {
+    let places = if decimals > 10 { 10 } else { decimals }
+    let scale_f: f64 = 1.0
+    let scale_u: u64 = 1
+    let i: u64 = 0
+    loop {
+        if i >= places { break }
+        scale_f = scale_f * 10.0
+        scale_u = scale_u * 10
+        i = i + 1
+    }
+    let rounded = (abs_f64(value) * scale_f + 0.5).to_u64()
+    let whole = rounded / scale_u
+    let frac = rounded % scale_u
+    let seps = separators(locale)
+    let out = group_digits("${whole}", seps.0)
+    if places > 0 {
+        out.push(seps.1)
+        let frac_text = "${frac}"
+        let pad = places - frac_text.len()
+        let j: u64 = 0
+        loop {
+            if j >= pad { break }
+            out.push("0")
+            j = j + 1
+        }
+        out.push(frac_text)
+    }
+    if value < 0.0 && rounded != 0 { "-${out}" } else { out }
+}
+
+// ratio 0.125 with 1 decimal -> "12.5%" (en-US), "12,5%" (id-ID).
+pub fn format_percent(locale: str, ratio: f64, decimals: u64) -> str {
+    "${format_number(locale, ratio * 100.0, decimals)}%"
+}
+
+fn currency_style(code: str) -> (str, u64) {
+    // (symbol, default decimals); empty symbol means "CODE amount".
+    if code == "IDR" { return ("Rp".clone(), 0) }
+    if code == "USD" { return ("$".clone(), 2) }
+    if code == "EUR" { return ("€".clone(), 2) }
+    if code == "GBP" { return ("£".clone(), 2) }
+    if code == "JPY" { return ("¥".clone(), 0) }
+    if code == "KRW" { return ("₩".clone(), 0) }
+    if code == "SGD" { return ("S$".clone(), 2) }
+    if code == "AUD" { return ("A$".clone(), 2) }
+    if code == "MYR" { return ("RM".clone(), 2) }
+    if code == "THB" { return ("฿".clone(), 2) }
+    if code == "CNY" { return ("¥".clone(), 2) }
+    if code == "INR" { return ("₹".clone(), 2) }
+    ("".clone(), 2)
+}
+
+// id-ID + IDR -> "Rp1.234.500"; en-US + USD -> "$1,234.50".
+pub fn format_currency(locale: str, amount: f64, code: str) -> str {
+    let style = currency_style(ascii_upper(code.trim()))
+    format_currency_decimals(locale, amount, code, style.1)
+}
+
+pub fn format_currency_decimals(locale: str, amount: f64, code: str, decimals: u64) -> str {
+    let upper = ascii_upper(code.trim())
+    let style = currency_style(upper)
+    let negative = amount < 0.0
+    let number = format_number(locale, abs_f64(amount), decimals)
+    let body = if style.0.is_empty() {
+        "${upper} ${number}"
+    } else {
+        "${style.0}${number}"
+    }
+    if negative && number != format_number(locale, 0.0, decimals) {
+        "-${body}"
+    } else {
+        body
+    }
+}
+
+// ---------- date and time formatting ----------
+
+pub fn month_name(locale: str, month: u64, abbreviated: bool) -> str {
+    if month < 1 || month > 12 { return "".clone() }
+    let idx = month - 1
+    if language_of(locale) == "id" {
+        let full = ["Januari", "Februari", "Maret", "April", "Mei", "Juni",
+            "Juli", "Agustus", "September", "Oktober", "November", "Desember"]
+        let short = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun",
+            "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+        if abbreviated { return short[idx].clone() }
+        return full[idx].clone()
+    }
+    let full = ["January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December"]
+    let short = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    if abbreviated { return short[idx].clone() }
+    full[idx].clone()
+}
+
+// weekday: 1 = Monday .. 7 = Sunday.
+pub fn weekday_name(locale: str, weekday: u64, abbreviated: bool) -> str {
+    if weekday < 1 || weekday > 7 { return "".clone() }
+    let idx = weekday - 1
+    if language_of(locale) == "id" {
+        let full = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+        let short = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"]
+        if abbreviated { return short[idx].clone() }
+        return full[idx].clone()
+    }
+    let full = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    let short = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    if abbreviated { return short[idx].clone() }
+    full[idx].clone()
+}
+
+fn pad2(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+// en-US -> "01/05/2026"; id-ID -> "05/01/2026"; bare en -> ISO order.
+pub fn format_date(locale: str, year: i64, month: u64, day: u64) -> str {
+    let n = normalize_locale(locale)
+    if n == "en-US" { return "${pad2(month)}/${pad2(day)}/${year}" }
+    if language_of(n) == "id" { return "${pad2(day)}/${pad2(month)}/${year}" }
+    if region_of(n).is_empty() && language_of(n) == "en" {
+        return "${year}-${pad2(month)}-${pad2(day)}"
+    }
+    "${pad2(day)}/${pad2(month)}/${year}"
+}
+
+// en-US -> "January 5, 2026"; id-ID -> "5 Januari 2026".
+pub fn format_date_long(locale: str, year: i64, month: u64, day: u64) -> str {
+    let name = month_name(locale, month, false)
+    if language_of(locale) == "id" { return "${day} ${name} ${year}" }
+    if normalize_locale(locale) == "en-US" { return "${name} ${day}, ${year}" }
+    "${day} ${name} ${year}"
+}
+
+pub fn format_date_short(locale: str, year: i64, month: u64, day: u64) -> str {
+    let name = month_name(locale, month, true)
+    if language_of(locale) == "id" { return "${day} ${name} ${year}" }
+    if normalize_locale(locale) == "en-US" { return "${name} ${day}, ${year}" }
+    "${day} ${name} ${year}"
+}
+
+// en-US -> "1:05:09 PM"; id-ID -> "13.05.09"; elsewhere "13:05:09".
+pub fn format_time(locale: str, hour: u64, minute: u64, second: u64) -> str {
+    let n = normalize_locale(locale)
+    if n == "en-US" {
+        let suffix = if hour < 12 { "AM" } else { "PM" }
+        let h12 = hour % 12
+        let shown = if h12 == 0 { 12 } else { h12 }
+        return "${shown}:${pad2(minute)}:${pad2(second)} ${suffix}"
+    }
+    if language_of(n) == "id" {
+        return "${pad2(hour)}.${pad2(minute)}.${pad2(second)}"
+    }
+    "${pad2(hour)}:${pad2(minute)}:${pad2(second)}"
+}
+
+pub fn format_time_short(locale: str, hour: u64, minute: u64) -> str {
+    let n = normalize_locale(locale)
+    if n == "en-US" {
+        let suffix = if hour < 12 { "AM" } else { "PM" }
+        let h12 = hour % 12
+        let shown = if h12 == 0 { 12 } else { h12 }
+        return "${shown}:${pad2(minute)} ${suffix}"
+    }
+    if language_of(n) == "id" { return "${pad2(hour)}.${pad2(minute)}" }
+    "${pad2(hour)}:${pad2(minute)}"
+}
+
+pub fn format_datetime(locale: str, year: i64, month: u64, day: u64, hour: u64, minute: u64) -> str {
+    "${format_date(locale, year, month, day)} ${format_time_short(locale, hour, minute)}"
+}
+
+pub fn format_datetime_long(locale: str, year: i64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> str {
+    "${format_date_long(locale, year, month, day)} ${format_time(locale, hour, minute, second)}"
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u64, u64, u64) {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if mo <= 2 { y + 1 } else { y }
+    let weekday = ((days + 3) % 7 + 7) % 7 + 1
+    (yr, mo.to_u64(), d.to_u64(), weekday.to_u64())
+}
+
+// Unix seconds, read as UTC.
+pub fn format_unix_date(locale: str, seconds: i64) -> str {
+    let days = floor_div(seconds, 86400)
+    let civil = civil_from_days(days)
+    format_date_long(locale, civil.0, civil.1, civil.2)
+}
+
+pub fn format_unix_datetime(locale: str, seconds: i64) -> str {
+    let days = floor_div(seconds, 86400)
+    let rem = seconds - days * 86400
+    let civil = civil_from_days(days)
+    let hour = (rem / 3600).to_u64()
+    let minute = ((rem % 3600) / 60).to_u64()
+    let second = (rem % 60).to_u64()
+    "${weekday_name(locale, civil.3, false)}, ${format_date_long(locale, civil.0, civil.1, civil.2)} ${format_time(locale, hour, minute, second)}"
+}
+
+// ---------- JSON catalogs ----------
+
+struct Parser {
+    src: str
+    pos: u64
+}
+
+fn p_peek(p: Parser) -> u8 {
+    if p.pos >= p.src.len() { 0 } else { p.src.byte(p.pos) }
+}
+
+fn p_skip_ws(mut p: Parser) {
+    loop {
+        if p.pos >= p.src.len() { break }
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+fn hex_value(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i64() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i64() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i64() }
+    -1
+}
+
+fn push_utf8(mut buf: std.bytes.Bytes, code: u64) {
+    if code < 128 {
+        buf.push_byte(code.to_u8())
+    } else if code < 2048 {
+        buf.push_byte((192 + code / 64).to_u8())
+        buf.push_byte((128 + code % 64).to_u8())
+    } else if code < 65536 {
+        buf.push_byte((224 + code / 4096).to_u8())
+        buf.push_byte((128 + (code / 64) % 64).to_u8())
+        buf.push_byte((128 + code % 64).to_u8())
+    } else {
+        buf.push_byte((240 + code / 262144).to_u8())
+        buf.push_byte((128 + (code / 4096) % 64).to_u8())
+        buf.push_byte((128 + (code / 64) % 64).to_u8())
+        buf.push_byte((128 + code % 64).to_u8())
+    }
+}
+
+fn p_hex4(mut p: Parser) -> Result<u64, str> {
+    let value: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        if p.pos >= p.src.len() { return .Err("truncated \\u escape at ${p.pos}") }
+        let digit = hex_value(p.src.byte(p.pos))
+        if digit < 0 { return .Err("bad hex digit at ${p.pos}") }
+        value = value * 16 + digit.to_u64()
+        p.pos = p.pos + 1
+        i = i + 1
+    }
+    .Ok(value)
+}
+
+fn p_string(mut p: Parser) -> Result<str, str> {
+    if p_peek(p) != 34 { return .Err("expected string at ${p.pos}") }
+    p.pos = p.pos + 1
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if p.pos >= p.src.len() { return .Err("unterminated string") }
+        let b = p.src.byte(p.pos)
+        if b == 34 {
+            p.pos = p.pos + 1
+            break
+        }
+        if b == 92 {
+            p.pos = p.pos + 1
+            if p.pos >= p.src.len() { return .Err("unterminated escape") }
+            let esc = p.src.byte(p.pos)
+            p.pos = p.pos + 1
+            if esc == 34 { buf.push_byte(34) }
+            else if esc == 92 { buf.push_byte(92) }
+            else if esc == 47 { buf.push_byte(47) }
+            else if esc == 98 { buf.push_byte(8) }
+            else if esc == 102 { buf.push_byte(12) }
+            else if esc == 110 { buf.push_byte(10) }
+            else if esc == 114 { buf.push_byte(13) }
+            else if esc == 116 { buf.push_byte(9) }
+            else if esc == 117 {
+                let first = p_hex4(mut p)
+                if first is .Err(msg) { return .Err(msg.clone()) }
+                let code = match first { .Ok(v) => v, .Err(_) => 0 }
+                if code >= 55296 && code <= 56319 &&
+                    p.pos + 1 < p.src.len() &&
+                    p.src.byte(p.pos) == 92 && p.src.byte(p.pos + 1) == 117 {
+                    p.pos = p.pos + 2
+                    let second = p_hex4(mut p)
+                    if second is .Err(msg) { return .Err(msg.clone()) }
+                    let low = match second { .Ok(v) => v, .Err(_) => 0 }
+                    if low >= 56320 && low <= 57343 {
+                        push_utf8(mut buf, 65536 + (code - 55296) * 1024 + (low - 56320))
+                    } else {
+                        push_utf8(mut buf, 65533)
+                    }
+                } else if code >= 55296 && code <= 57343 {
+                    push_utf8(mut buf, 65533)
+                } else {
+                    push_utf8(mut buf, code)
+                }
+            } else {
+                return .Err("bad escape at ${p.pos}")
+            }
+            continue
+        }
+        buf.push_byte(b)
+        p.pos = p.pos + 1
+    }
+    let text = try buf.to_str()
+    match text {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("catalog text is not valid UTF-8".clone()),
+    }
+}
+
+fn p_value(mut p: Parser, mut out: Map<str, str>, prefix: str) -> Result<u64, str> {
+    p_skip_ws(mut p)
+    let b = p_peek(p)
+    if b == 123 {
+        return p_object(mut p, mut out, prefix)
+    }
+    if b == 91 {
+        p.pos = p.pos + 1
+        let count: u64 = 0
+        let index: u64 = 0
+        p_skip_ws(mut p)
+        if p_peek(p) == 93 {
+            p.pos = p.pos + 1
+            return .Ok(0)
+        }
+        loop {
+            let child = if prefix.is_empty() { "${index}" } else { "${prefix}.${index}" }
+            let r = p_value(mut p, mut out, child)
+            if r is .Err(msg) { return .Err(msg.clone()) }
+            count = count + (match r { .Ok(v) => v, .Err(_) => 0 })
+            index = index + 1
+            p_skip_ws(mut p)
+            if p_peek(p) == 44 {
+                p.pos = p.pos + 1
+                continue
+            }
+            if p_peek(p) == 93 {
+                p.pos = p.pos + 1
+                break
+            }
+            return .Err("expected ',' or ']' at ${p.pos}")
+        }
+        return .Ok(count)
+    }
+    if b == 34 {
+        let r = p_string(mut p)
+        if r is .Err(msg) { return .Err(msg.clone()) }
+        let value = match r { .Ok(v) => v, .Err(_) => "".clone() }
+        if prefix.is_empty() { return .Err("catalog root must be an object".clone()) }
+        out.insert(prefix.clone(), value)
+        return .Ok(1)
+    }
+    // Numbers, true, false and null carry no message text; skip them.
+    let start = p.pos
+    loop {
+        if p.pos >= p.src.len() { break }
+        let c = p.src.byte(p.pos)
+        let part = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) ||
+            c == 45 || c == 43 || c == 46
+        if !part { break }
+        p.pos = p.pos + 1
+    }
+    if p.pos == start { return .Err("unexpected character at ${p.pos}") }
+    .Ok(0)
+}
+
+fn p_object(mut p: Parser, mut out: Map<str, str>, prefix: str) -> Result<u64, str> {
+    p.pos = p.pos + 1
+    let count: u64 = 0
+    p_skip_ws(mut p)
+    if p_peek(p) == 125 {
+        p.pos = p.pos + 1
+        return .Ok(0)
+    }
+    loop {
+        p_skip_ws(mut p)
+        let key_r = p_string(mut p)
+        if key_r is .Err(msg) { return .Err(msg.clone()) }
+        let key = match key_r { .Ok(v) => v, .Err(_) => "".clone() }
+        p_skip_ws(mut p)
+        if p_peek(p) != 58 { return .Err("expected ':' at ${p.pos}") }
+        p.pos = p.pos + 1
+        let child = if prefix.is_empty() { key.clone() } else { "${prefix}.${key}" }
+        let r = p_value(mut p, mut out, child)
+        if r is .Err(msg) { return .Err(msg.clone()) }
+        count = count + (match r { .Ok(v) => v, .Err(_) => 0 })
+        p_skip_ws(mut p)
+        if p_peek(p) == 44 {
+            p.pos = p.pos + 1
+            continue
+        }
+        if p_peek(p) == 125 {
+            p.pos = p.pos + 1
+            break
+        }
+        return .Err("expected ',' or '}' at ${p.pos}")
+    }
+    .Ok(count)
+}
+
+// Parse a JSON catalog into flat dot keys. Nested objects and arrays
+// flatten: {"cart": {"items": {"one": "1 item"}}} gives the key
+// "cart.items.one". Non-string leaves are skipped.
+pub fn parse_catalog(json: str) -> Result<Map<str, str>, str> {
+    let p = Parser { src: json.clone(), pos: 0 }
+    p_skip_ws(mut p)
+    if p_peek(p) != 123 {
+        return .Err("catalog root must be a JSON object".clone())
+    }
+    let out = Map.new<str, str>()
+    let r = p_object(mut p, mut out, "")
+    if r is .Err(msg) { return .Err(msg.clone()) }
+    p_skip_ws(mut p)
+    if p.pos < p.src.len() {
+        return .Err("trailing content at ${p.pos}")
+    }
+    .Ok(out)
+}
+
+fn json_escape(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0
+    let start: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        let rep = if b == 34 { "\\\"" }
+            else if b == 92 { "\\\\" }
+            else if b == 10 { "\\n" }
+            else if b == 13 { "\\r" }
+            else if b == 9 { "\\t" }
+            else { "" }
+        if !rep.is_empty() {
+            out.push(s[start..i])
+            out.push(rep)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+// Flat entries back out as a pretty JSON object, insertion order kept.
+pub fn catalog_to_json(entries: Map<str, str>) -> str {
+    if entries.is_empty() { return "{}".clone() }
+    let lines = Vec.new<str>()
+    entries.for_each({ k, v =>
+        lines.push("  \"${json_escape(k)}\": \"${json_escape(v)}\"")
+    })
+    "{\n${std.text.join(lines, ",\n")}\n}"
+}
