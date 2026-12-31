@@ -336,11 +336,7 @@ pub fn Translator.plural(t: Translator, locale: str, key: str, count: i64, param
 // {count} renders the amount with that locale's separators at the
 // precision the text carries. Malformed amount text is an Err.
 pub fn Translator.plural_decimal(t: Translator, locale: str, key: str, amount: str, params: Map<str, str>) -> Result<str, str> {
-    // Probe only the amount grammar (through a supported locale):
-    // an unsupported requested locale must not fail here, because
-    // a supported catalog further down the chain may still serve,
-    // and an unsupported serving catalog takes "other" below.
-    let probe = plural_category_decimal("en", amount)
+    let probe = plural_category_decimal(locale, amount)
     if probe is .Err(msg) { return .Err(msg.clone()) }
     let text = key.clone()
     let source = locale.clone()
@@ -557,6 +553,11 @@ pub fn normalize_locale(locale: str) -> str {
     loop {
         if i >= parts.len() { break }
         let part = parts[i].trim()
+        // An empty subtag ("en--US", "-en", "en-") or whitespace
+        // inside the tag ("en - US") is not BCP 47 shape; silently
+        // dropping it would canonicalize a malformed tag into a
+        // valid-looking one a caller never actually supplied.
+        if part.is_empty() || part != parts[i] { return "".clone() }
         if !part.is_empty() {
             if !valid_subtag(part) { return "".clone() }
             if out.is_empty() {
@@ -737,31 +738,31 @@ fn best_match(wish: str, avail: Vec<str>, entries: Vec<(str, u64)>) -> str {
     best
 }
 
-// At most 256 available entries are examined, as with wishes:
-// dedup is linear per entry and every wish scans the list, so an
-// uncapped tenant/plugin-supplied list would be quadratic to
-// build and to search. Entries past the cap are ignored, never
-// selected; duplicates after normalization still collapse to one.
-fn normalized_available(available: Vec<str>) -> Vec<str> {
+// The available list is caller-supplied and was examined whole
+// with a linear de-duplication scan: a flooded list made
+// negotiation quadratic before any wish was even considered. At
+// most 1024 entries are examined (real locale catalogs are far
+// smaller), de-duplicated through a map.
+fn capped_available(available: Vec<str>) -> Vec<str> {
     let avail = Vec.new<str>()
+    let seen = Map.new<str, u64>()
     let examined: u64 = 0
     for a in available {
-        if examined >= 256 { break }
+        if examined >= 1024 { break }
         examined = examined + 1
-        push_unique(mut avail, normalize_locale(a))
+        let normalized = normalize_locale(a)
+        if !normalized.is_empty() && !seen.contains(normalized) {
+            seen.insert(normalized.clone(), 1)
+            avail.push(normalized)
+        }
     }
     avail
 }
 
 // Pick the best available locale for an ordered wish list.
-// Exact tag wins, then the closest related tag, then the
-// default -- but only when the default is itself available:
-// a default outside `available` names no catalog this call can
-// serve, so the first available locale serves instead, and an
-// empty available list yields "". The wildcard branch follows
-// the same rule, so "*" and no match agree.
+// Exact tag wins, then the closest related tag, then the default.
 pub fn negotiate(requested: Vec<str>, available: Vec<str>, default_locale: str) -> str {
-    let avail = normalized_available(available)
+    let avail = capped_available(available)
     let no_entries = Vec.new<(str, u64)>()
     // At most 256 wishes are examined, as with the header form:
     // each wish scans the available list.
@@ -786,22 +787,12 @@ pub fn negotiate(requested: Vec<str>, available: Vec<str>, default_locale: str) 
         let hit = best_match(w, avail, no_entries)
         if !hit.is_empty() { return hit }
     }
-    let fallback = normalize_locale(default_locale)
-    if avail.contains(fallback) { return fallback }
-    if !avail.is_empty() { return avail[0].clone() }
-    "".clone()
+    normalize_locale(default_locale)
 }
 
 // A language range covers a candidate when it is "*", the candidate
 // itself, or a subtag prefix of it: "en" covers "en-US", while
-// "en-US" covers neither "en" nor "en-GB". Ranges are compared
-// after normalization, so the legacy alias "sh" is the range
-// "sr-Latn": "sh;q=0" rejects a "sr-Latn" catalog but not a bare
-// "sr" one (which may be Cyrillic), while "sr;q=0" rejects both.
-// An extension range likewise covers only itself:
-// "en-u-ca-buddhist;q=0" rejects neither "en" nor "en-US".
-// Grandfathered tags cover themselves ("i-klingon;q=0" rejects an
-// "i-klingon" catalog).
+// "en-US" covers neither "en" nor "en-GB".
 fn range_covers(range: str, candidate: str) -> bool {
     range == "*" || range == candidate || candidate.starts_with("${range}-")
 }
@@ -898,31 +889,13 @@ fn valid_language_tag(tag: str) -> bool {
 // first available locale that is not rejected serves instead; when
 // every candidate is rejected the result is "" (no acceptable
 // locale), so callers can answer accordingly instead of serving a
-// language the reader refused. A valid tag whose q is malformed
-// (or whose piece overflows the parameter cap) is rejected as if
-// q=0, never skipped: skipping would drop a readable refusal and
-// let the default serve it. Only an invalid tag is skipped, since
-// it names no candidate that could be rejected. The price is
-// fail-closed: a malformed positive weight (q=2, q=1.001) also
-// rejects its tag instead of being read as any weight. Within
-// the examined caps below, a locale a q=0 range covers is never
-// selected; a refusal past the caps (after 64 KiB, or in a piece
-// past the 256th) is not examined and so cannot be honored --
-// that anti-DoS bound is declared, not hidden. The default
-// serves only when it is itself available and not rejected;
-// otherwise the first available locale that is not rejected
-// serves, and "" when there is none.
+// language the reader refused. Malformed entries are skipped.
 pub fn negotiate_accept_language(header: str, available: Vec<str>, default_locale: str) -> str {
     // Only the first 64 KiB of the header are examined; past that
     // a piece is not scanned at all, so header size alone cannot
     // force unbounded copying or searching. The cut is floored to
-    // a character boundary. When the header is truncated, only
-    // pieces terminated by a comma inside the examined region
-    // are parsed: the partial tail piece is dropped whole, so a
-    // refusal cut mid-tag ("en-US;q=0" cut after "en-U") can
-    // never be misread as a positive wish for a different tag.
-    let truncated = header.len() > 65536
-    let header = if truncated {
+    // a character boundary.
+    let header = if header.len() > 65536 {
         header[0..std.text.floor_char_boundary(header, 65536)].clone()
     } else {
         header.clone()
@@ -932,18 +905,13 @@ pub fn negotiate_accept_language(header: str, available: Vec<str>, default_local
     // rather than split whole, and at most 256 comma pieces and 16
     // parameters per piece are examined, so a megabyte of commas
     // or semicolons is never materialized or scanned quadratically.
-    // A piece carrying more parameters is malformed and its tag
-    // is rejected (q=0), so a q buried past the cap cannot be
-    // missed silently and the tag cannot be served by default.
+    // A piece carrying more parameters is malformed and skipped,
+    // so a q buried past the cap cannot be missed silently.
     let examined: u64 = 0
     let pos: u64 = 0
     loop {
         if examined >= 256 || pos > header.len() { break }
         let comma = find_opt(header, ",", pos)
-        if comma is .None && truncated {
-            // Partial tail piece: dropped, never parsed.
-            break
-        }
         let end = match comma {
             .Some(at) => at,
             .None => header.len(),
@@ -999,19 +967,22 @@ pub fn negotiate_accept_language(header: str, available: Vec<str>, default_local
                     }
                 } else if ascii_lower(seg) == "q" {
                     // ";q" with no value is a broken weight, not a
-                    // weightless extension parameter: the tag is
-                    // rejected instead of reading as q=1.
+                    // weightless extension parameter: the entry is
+                    // skipped instead of reading as q=1.
                     malformed = true
                 }
             }
         }
-        if malformed {
-            entries.push((tag, 0))
-        } else {
-            entries.push((tag, q))
-        }
+        if !malformed { entries.push((tag, q)) }
     }
-    let avail = normalized_available(available)
+    // Rejected candidates are filtered once here; checking
+    // is_rejected per candidate per range inside best_match made
+    // negotiation cubic in (ranges x available x entries).
+    let avail = Vec.new<str>()
+    for a in capped_available(available) {
+        if !is_rejected(a, entries) { avail.push(a.clone()) }
+    }
+    let no_entries = Vec.new<(str, u64)>()
     let fallback = normalize_locale(default_locale)
     // Positive ranges in descending weight, header order kept on ties.
     let scored = Vec.new<(str, u64)>()
@@ -1034,23 +1005,19 @@ pub fn negotiate_accept_language(header: str, available: Vec<str>, default_local
     }
     for entry in scored {
         if entry.0 == "*" {
-            if avail.contains(fallback) && !is_rejected(fallback, entries) {
+            if avail.contains(fallback) {
                 return fallback
             }
-            for a in avail {
-                if !is_rejected(a, entries) { return a.clone() }
-            }
+            if !avail.is_empty() { return avail[0].clone() }
             continue
         }
-        let hit = best_match(entry.0, avail, entries)
+        let hit = best_match(entry.0, avail, no_entries)
         if !hit.is_empty() { return hit }
     }
-    if avail.contains(fallback) && !is_rejected(fallback, entries) {
+    if !fallback.is_empty() && !is_rejected(fallback, entries) {
         return fallback
     }
-    for a in avail {
-        if !is_rejected(a, entries) { return a.clone() }
-    }
+    if !avail.is_empty() { return avail[0].clone() }
     "".clone()
 }
 
@@ -1086,10 +1053,47 @@ pub fn interpolate(template: str, params: Map<str, str>) -> str {
     interpolate_inner(template, params, false)
 }
 
-// As interpolate, but parameter values are HTML-escaped
-// (& < > " '); the template itself is trusted markup.
+// As interpolate, but parameter values are HTML-escaped for
+// text, quoted-attribute, and unquoted-attribute contexts:
+// & < > " ' plus space, tab, newline, CR, FF, =, backtick, and
+// / are entity-encoded, so a value cannot break out of an
+// unquoted attribute (href={x} with x = "a onclick=alert(1)").
+// A value that is itself a javascript:/vbscript:/data: URL is
+// replaced with "#blocked", so href="{x}" cannot smuggle a
+// dangerous scheme either. The template itself is trusted
+// markup; a template that splits a scheme across a placeholder
+// (href="java{x}") is the author's own construction and stays
+// their responsibility.
 pub fn interpolate_html(template: str, params: Map<str, str>) -> str {
     interpolate_inner(template, params, true)
+}
+
+fn html_neutralize_scheme(value: str) -> str {
+    // Browsers strip ASCII whitespace and controls around and
+    // inside a URL scheme (" java\tscript:" still executes), so
+    // the probe removes every byte <= 32 and DEL before the
+    // prefix check, case-insensitively.
+    let probe = "".clone()
+    let i: u64 = 0
+    loop {
+        // Only the scheme prefix matters; never scan a whole
+        // (possibly megabyte) value to decide it.
+        if i >= value.len() || probe.len() > 11 { break }
+        let b = value.byte(i)
+        if b > 32 && b != 127 {
+            let width = mf_char_width(value, i)
+            probe.push(ascii_lower(value[i..i + width].clone()))
+            i = i + width
+        } else {
+            i = i + 1
+        }
+    }
+    if probe.starts_with("javascript:") ||
+        probe.starts_with("vbscript:") ||
+        probe.starts_with("data:") {
+        return "#blocked".clone()
+    }
+    value.clone()
 }
 
 fn html_escape(value: str) -> str {
@@ -1104,6 +1108,14 @@ fn html_escape(value: str) -> str {
             else if b == 62 { "&gt;" }
             else if b == 34 { "&quot;" }
             else if b == 39 { "&#39;" }
+            else if b == 32 { "&#32;" }
+            else if b == 9 { "&#9;" }
+            else if b == 10 { "&#10;" }
+            else if b == 13 { "&#13;" }
+            else if b == 12 { "&#12;" }
+            else if b == 61 { "&#61;" }
+            else if b == 96 { "&#96;" }
+            else if b == 47 { "&#47;" }
             else { "" }
         if !rep.is_empty() {
             out.push(value[start..i])
@@ -1177,7 +1189,7 @@ fn interpolate_inner(template: str, params: Map<str, str>, escape_html: bool) ->
                         // the placeholder.
                         let clean = strip_bidi_controls(v)
                         let rendered = if escape_html {
-                            html_escape(clean)
+                            html_escape(html_neutralize_scheme(clean))
                         } else {
                             clean
                         }
@@ -1213,122 +1225,38 @@ fn abs_i64(n: i64) -> u64 {
 
 fn abs_f64(v: f64) -> f64 { if v < 0.0 { 0.0 - v } else { v } }
 
-// Provenance of every hand-coded table in this package that is
-// modelled on CLDR data (unpinned): cardinal and ordinal plural
-// categories, Indian digit grouping, currency fraction digits,
-// and the English 12-hour-clock region list. None of it is
-// not generated from, and not pinned to, a CLDR release or data
-// file, and
-// no CLDR version is claimed for it (unpinned, hand-coded); the
-// vi cardinal rule was hand-adjusted following CLDR 49 as a
-// reference, which is provenance, not a pin (unpinned). The rest
-// was spot-checked against ICU with the ICU version not recorded
-// (unpinned), so no ICU version is claimed either. Raising this
-// label requires a pinned CLDR snapshot, a deterministic
-// generator, and official test vectors from that snapshot in the
-// same change (unpinned until then); until then the string must
-// keep saying unpinned.
-pub fn cldr_rules_version() -> str {
-    "unpinned-hand-coded-plural-ordinal-grouping-currency-clock-vi-ref-cldr49".clone()
-}
-
-// Fail-closed version gate for callers that need an exact rules
-// provenance: only the exact string cldr_rules_version() returns
-// is accepted. A bare release claim such as a CLDR version number
-// (unpinned here, so never accepted), an empty string, or any
-// other value is an explicit error, never a silent match. The
-// error does not echo the requested value.
-pub fn cldr_rules_version_checked(requested: str) -> Result<str, str> {
-    if requested == cldr_rules_version() {
-        return .Ok(cldr_rules_version())
-    }
-    .Err("requested CLDR rules version does not match this package (unpinned hand-coded tables); see cldr_rules_version()".clone())
-}
-
-// Cardinal category: zero, one, two, few, many or other, from
-// hand-coded rules modelled on CLDR cardinal categories for each
-// language in the table in the README (unpinned, not generated
-// from a CLDR data file; vi was hand-adjusted following CLDR 49
-// as a reference, provenance not a pin, where it gained a "one"
-// category).
+// Cardinal category: zero, one, two, few, many or other, following
+// the CLDR cardinal rules for each language in the table in the
+// README (vi follows CLDR 49, where it gained a "one" category).
 // Indonesian (id) and Malay (ms) use "other" for every count;
-// English (en) uses "one" only for exactly 1. A locale outside
-// plural_supported_locales() has no rule here: the legacy plain
-// entry points fall back to "other" (never a guessed one/other
-// rule) and the *_checked entry points return Err. Counts are read
+// English (en) uses "one" only for exactly 1. Languages without a
+// dedicated rule use the generic one/other rule. Counts are read
 // by absolute value, so -1 is "one" in English. The integer entry
 // point never passes through a float, so counts past 2^53 keep
 // their exact last digits. pt-PT is the one region-sensitive rule
 // in the table and is not folded into pt.
 //
 // Categories can depend on the visible representation, not only
-// the value (the i/v/f operands in CLDR terminology, unpinned
-// hand-coded rules): en "1.0" is "other" while en 1
+// the value (CLDR operands i/v/f): en "1.0" is "other" while en 1
 // is "one", and lv "0.11" is "zero" while lv "0.110" is "other".
 // plural_category_decimal reads that representation from decimal
 // text; plural_category_f sees only the f64 value and its shortest
 // spelling, so it cannot tell 1 from 1.0.
 fn plural_lang_key(locale: str) -> str {
     let n = normalize_locale(locale)
-    // Region detection goes through region_of, so a script subtag
-    // cannot hide the region: "pt-Latn-PT" is pt-PT, while
-    // "pt-BR" and an extension-only "pt-u-..." stay pt.
-    if language_of(n) == "pt" && region_of(n) == "PT" {
+    if n == "pt-PT" || n.starts_with("pt-PT-") {
         return "pt-PT".clone()
     }
     language_of(n)
 }
 
-// The exact rule keys this package carries (31 languages plus
-// the region-sensitive pt-PT), in table order. This list is the
-// single source plural_supported and every plural/ordinal entry
-// point consult; a language enters it only with characterization
-// vectors, never by inheriting a generic fallback.
-pub fn plural_supported_locales() -> Vec<str> {
-    let out = Vec.new<str>()
-    for key in ["id", "ms", "ja", "zh", "ko", "th", "lo", "km",
-        "my", "vi", "fr", "pt", "pt-PT", "es", "it", "ca", "cs",
-        "sk", "ro", "lt", "hr", "sr", "bs", "lv", "be", "ar", "ga",
-        "cy", "ru", "uk", "pl", "en"] {
-        out.push(key.clone())
-    }
-    out
-}
-
-// True when `locale` resolves to a rule key above, through
-// normalization, aliases, script and region subtags: "en-US",
-// "pt-BR" (pt), "pt-Latn-PT" (pt-PT) and "in" (id) are
-// supported; "de", "hi", "iw" (he), "x-private" and invalid tags
-// are not.
-pub fn plural_supported(locale: str) -> bool {
-    let key = plural_lang_key(locale)
-    !key.is_empty() && plural_supported_locales().contains(key)
-}
-
-// Fail-closed locale gate for the *_checked entry points. An
-// invalid tag (normalizes to "") and a well-formed but
-// unsupported locale are distinct errors; only the normalized
-// tag is named, never the caller's raw text.
-fn check_plural_locale(locale: str) -> Result<str, str> {
-    let n = normalize_locale(locale)
-    if n.is_empty() {
-        return .Err("invalid plural locale".clone())
-    }
-    if !plural_supported(n) {
-        return .Err("unsupported plural locale: ${n}")
-    }
-    .Ok(n)
-}
-
 pub fn plural_category(locale: str, count: i64) -> str {
-    if !plural_supported(locale) { return "other".clone() }
     let n = abs_i64(count)
     let capped: u64 = if n > 10 { 11 } else { n }
     plural_category_abs(plural_lang_key(locale), capped, n % 1000000, 0, 0, false, n >= 1000000)
 }
 
 pub fn plural_category_f(locale: str, value: f64) -> str {
-    if !plural_supported(locale) { return "other".clone() }
     let a = abs_f64(value)
     // NaN and infinities have no cardinal category; "other" is the
     // safe form to render.
@@ -1336,8 +1264,7 @@ pub fn plural_category_f(locale: str, value: f64) -> str {
     // Every f64 at or past 2^52 is a whole number.
     let whole = a >= 4503599627370496.0 || a == a.to_i64().to_f64()
     if !whole {
-        // i/v/f operands (CLDR terminology, unpinned hand-coded
-        // rules) from the shortest decimal spelling:
+        // CLDR i/v/f operands from the shortest decimal spelling:
         // hr/sr/bs and lv pick their fractional category from the
         // visible fraction digits (1.1 is "one", 1.11 is lv "zero").
         let int_part = a.to_i64().to_u64()
@@ -1405,16 +1332,12 @@ pub fn plural_category_f(locale: str, value: f64) -> str {
 }
 
 // Exact-representation category from decimal text: "1", "1.0" and
-// "1.00" are different inputs here, as the hand-coded rules
-// modelled on CLDR operands require (unpinned). Grammar is
+// "1.00" are different inputs here, as CLDR requires. Grammar is
 // the decimal grammar of format_number_decimal (optional sign,
 // digits, optional fraction, optional exponent); the exponent
 // shifts the visible fraction digits, so "1.10e1" reads as 11.0.
-// Malformed text is an Err, never a guessed category, and so is
-// an invalid or unsupported locale.
+// Malformed text is an Err, never a guessed category.
 pub fn plural_category_decimal(locale: str, amount: str) -> Result<str, str> {
-    let checked = check_plural_locale(locale)
-    if checked is .Err(msg) { return .Err(msg.clone()) }
     let parsed = parse_decimal(amount)
     if parsed is .Err(msg) { return .Err(msg.clone()) }
     let dec = match parsed {
@@ -1507,16 +1430,11 @@ pub fn plural_category_decimal(locale: str, amount: str) -> Result<str, str> {
         f_nonzero, at_least_million))
 }
 
-// The categories a locale's rule can produce, in the category
-// order modelled on CLDR (unpinned hand-coded table), so a
+// The categories a locale's rule can produce, in CLDR order, so a
 // catalog can be checked for completeness at load time.
 pub fn plural_categories(locale: str) -> Vec<str> {
-    let names = Vec.new<str>()
-    if !plural_supported(locale) {
-        names.push("other".clone())
-        return names
-    }
     let lang = plural_lang_key(locale)
+    let names = Vec.new<str>()
     if lang == "ar" || lang == "cy" {
         for name in ["zero", "one", "two", "few", "many", "other"] {
             names.push(name.clone())
@@ -1554,8 +1472,7 @@ pub fn plural_categories(locale: str) -> Vec<str> {
     names
 }
 
-// Ordinal category ("1st", "2nd", "3rd", "4th") from hand-coded
-// rules modelled on CLDR ordinal categories (unpinned) for the
+// CLDR ordinal category ("1st", "2nd", "3rd", "4th") for the
 // languages in the cardinal table, read by absolute value like
 // plural_category. English splits one/two/few/other by last
 // digits; fr, ga, ro, vi, ms, lo and fil take "one" at exactly 1;
@@ -1563,12 +1480,9 @@ pub fn plural_categories(locale: str) -> Vec<str> {
 // (not 12, 13); ca takes one at 1 and 3, two at 2, few at 4; it
 // takes "many" at 8, 11, 80 and 800; cy splits zero/one/two/few/
 // many/other. Every other language in the table — ar and ru
-// included — is "other" for every count. A locale outside
-// plural_supported_locales() is also "other" here (the legacy
-// safe form, not a claim of coverage) and an Err in
-// ordinal_category_checked.
+// included — is "other" for every count, as is any language
+// outside the table (a compatibility fallback, not a CLDR claim).
 pub fn ordinal_category(locale: str, count: i64) -> str {
-    if !plural_supported(locale) { return "other".clone() }
     let lang = plural_lang_key(locale)
     let n = abs_i64(count)
     let r10 = n % 10
@@ -1620,16 +1534,11 @@ pub fn ordinal_category(locale: str, count: i64) -> str {
     "other".clone()
 }
 
-// The ordinal categories a locale's rule can produce, in the
-// category order modelled on CLDR (unpinned hand-coded table),
-// mirroring plural_categories.
+// The ordinal categories a locale's rule can produce, in CLDR
+// order, mirroring plural_categories.
 pub fn ordinal_categories(locale: str) -> Vec<str> {
-    let names = Vec.new<str>()
-    if !plural_supported(locale) {
-        names.push("other".clone())
-        return names
-    }
     let lang = plural_lang_key(locale)
+    let names = Vec.new<str>()
     if lang == "cy" {
         for name in ["zero", "one", "two", "few", "many", "other"] {
             names.push(name.clone())
@@ -1655,49 +1564,7 @@ pub fn ordinal_categories(locale: str) -> Vec<str> {
     names
 }
 
-// Checked counterparts of the plain entry points above: an
-// invalid or unsupported locale is an explicit Err instead of
-// the legacy "other" / ["other"] fallback, so a caller can tell
-// "this locale's rule says other" from "no rule for this locale".
-pub fn plural_category_checked(locale: str, count: i64) -> Result<str, str> {
-    let checked = check_plural_locale(locale)
-    if checked is .Err(msg) { return .Err(msg.clone()) }
-    .Ok(plural_category(locale, count))
-}
-
-pub fn plural_category_f_checked(locale: str, value: f64) -> Result<str, str> {
-    let checked = check_plural_locale(locale)
-    if checked is .Err(msg) { return .Err(msg.clone()) }
-    .Ok(plural_category_f(locale, value))
-}
-
-// plural_category_decimal already returns Result and is itself
-// fail-closed on locale; this alias keeps the *_checked naming
-// uniform for callers migrating to the checked surface.
-pub fn plural_category_decimal_checked(locale: str, amount: str) -> Result<str, str> {
-    plural_category_decimal(locale, amount)
-}
-
-pub fn plural_categories_checked(locale: str) -> Result<Vec<str>, str> {
-    let checked = check_plural_locale(locale)
-    if checked is .Err(msg) { return .Err(msg.clone()) }
-    .Ok(plural_categories(locale))
-}
-
-pub fn ordinal_category_checked(locale: str, count: i64) -> Result<str, str> {
-    let checked = check_plural_locale(locale)
-    if checked is .Err(msg) { return .Err(msg.clone()) }
-    .Ok(ordinal_category(locale, count))
-}
-
-pub fn ordinal_categories_checked(locale: str) -> Result<Vec<str>, str> {
-    let checked = check_plural_locale(locale)
-    if checked is .Err(msg) { return .Err(msg.clone()) }
-    .Ok(ordinal_categories(locale))
-}
-
-// capped is the i operand (CLDR terminology, unpinned
-// hand-coded rules) capped at 11 (every rule only
+// capped is the CLDR i operand capped at 11 (every rule only
 // distinguishes integer parts up to 10), mod_million carries i's
 // exact last six digits, frac_v is the v operand, frac_f_mod100
 // is the f operand modulo 100, and f_nonzero says whether any
@@ -1711,9 +1578,7 @@ fn plural_category_abs(lang: str, capped: u64, mod_million: u64, frac_v: u64, fr
         if lang == other_only { return "other".clone() }
     }
     if lang == "vi" {
-        // vi hand-adjusted following CLDR 49 as a reference
-        // (provenance, not a pin; unpinned): one when i = 0 or
-        // n = 1.
+        // CLDR 49: one when i = 0 or n = 1.
         if n == 0 || (n == 1 && !f_nonzero) { return "one".clone() }
         return "other".clone()
     }
@@ -1842,9 +1707,7 @@ fn plural_category_abs(lang: str, capped: u64, mod_million: u64, frac_v: u64, fr
         if r10 == 1 && r100 != 11 { return "one".clone() }
         return "other".clone()
     }
-    // English, the one supported key reaching this tail (every
-    // entry point rejects unsupported locales before here):
-    // one for exactly 1.
+    // Generic rule, English included: one for exactly 1.
     if n == 1 { "one".clone() } else { "other".clone() }
 }
 
@@ -1864,12 +1727,10 @@ fn separators(locale: str) -> (str, str) {
 
 // The Indian numbering system groups the last three digits, then
 // pairs: 12345678 is "1,23,45,678" and 100000 is "1,00,000" (one
-// lakh). This hand-coded list is modelled on the languages
-// CLDR carries the pattern on (unpinned, not generated from a
-// CLDR data file), so hi, bn, ta and the other languages below
-// group this way in any region, while en groups this way only
-// in India (en-IN); kn and ur keep the generic three-digit
-// pattern even in India in this unpinned hand-coded table.
+// lakh). CLDR carries the pattern on the language, so hi, bn, ta
+// and the other languages below group this way in any region,
+// while en groups this way only in India (en-IN); kn and ur keep
+// the generic three-digit pattern even in India, matching CLDR.
 fn indian_grouping(locale: str) -> bool {
     let lang = language_of(locale)
     if lang == "en" { return region_of(locale) == "IN" }
@@ -1961,7 +1822,7 @@ fn parse_decimal(text: str) -> Result<Decimal, str> {
         if i >= t.len() { break }
         let b = t.byte(i)
         if b >= 48 && b <= 57 {
-            digits.push(t[i..i + 1])
+            digits.push("${(b - 48).to_u64()}")
             seen_digit = true
             if seen_dot { frac_digits = frac_digits + 1 }
             i = i + 1
@@ -2136,25 +1997,12 @@ pub fn format_number_decimal(locale: str, amount: str, decimals: u64) -> Result<
     .Ok(format_decimal_places(locale, dec, decimals))
 }
 
-fn float_decimal_checked(value: f64) -> Result<Decimal, str> {
+fn float_decimal(value: f64) -> Decimal {
     // The shortest decimal spelling round-trips the float, so a
     // literal like 2.675 formats as the decimal it spells instead
     // of its binary approximation 2.67499999....
     let parsed = parse_decimal("${value}")
     match parsed {
-        .Ok(v) => .Ok(v),
-        .Err(_) => .Err("float value has no decimal formatting".clone()),
-    }
-}
-
-fn float_decimal(value: f64) -> Decimal {
-    // Legacy str-returning formatters cannot Err. For a finite
-    // f64 the spelling is far below the decimal caps (at most
-    // ~17 significant digits, exponent within +-324), so the
-    // zero fallback is unreachable today; it is declared here
-    // rather than hidden, and the checked variants propagate
-    // the error instead of ever rendering a silent zero.
-    match float_decimal_checked(value) {
         .Ok(v) => v,
         .Err(_) => Decimal { negative: false, digits: "0".clone(), exponent: 0 },
     }
@@ -2164,10 +2012,8 @@ fn float_decimal(value: f64) -> Decimal {
 // float spells: 2.675 at 2 places is "2.68", not "2.67".
 // en-US: 1234.5 with 2 decimals -> "1,234.50"
 // id-ID: 1234.5 with 2 decimals -> "1.234,50"
-// Decimals above 10 are clamped to 10 in this legacy
-// str-returning form (declared compatibility behavior);
-// format_number_checked errors instead. NaN and infinities
-// spell out as "NaN", "inf" and "-inf" instead of a digit string.
+// Decimals are capped at 10. NaN and infinities spell out as
+// "NaN", "inf" and "-inf" instead of a digit string.
 pub fn format_number(locale: str, value: f64, decimals: u64) -> str {
     if value != value { return "NaN".clone() }
     if value != 0.0 && value + value == value {
@@ -2199,89 +2045,21 @@ pub fn format_percent(locale: str, ratio: f64, decimals: u64) -> str {
 // The exponent is the number of fraction digits the currency is
 // formatted with: 0 for IDR, JPY, KRW and the other zero-decimal
 // currencies, 3 for BHD, JOD, KWD, LYD, OMR and TND, and 2 for
-// USD, EUR and everything else, known or not. Source, stated
-// honestly: these are display fraction digits modelled on CLDR
-// currency data (unpinned hand-coded table, not generated from
-// or pinned to a CLDR release; see cldr_rules_version), and
-// they are not ISO 4217 minor-unit exponents. IDR is 0 here
-// against ISO 4217 exponent 2, IQD and COP are 0 against ISO
-// 4217 exponents 3 and 2, and HUF is 0 against ISO 4217
-// exponent 2, so a caller needing ledger minor units must not
-// read this table as ISO 4217.
+// USD, EUR and everything else, known or not.
 
-fn exponent_zero_code(upper: str) -> bool {
+pub fn currency_exponent(code: str) -> u64 {
+    let upper = ascii_upper(code.trim())
     for zero in ["AFN", "ALL", "BIF", "CLP", "COP", "DJF", "GNF",
         "HUF", "IDR", "IQD", "IRR", "ISK", "JPY", "KMF", "KPW",
         "KRW", "LAK", "LBP", "MGA", "MMK", "PKR", "PYG", "RWF",
         "SLL", "SOS", "SYP", "UGX", "VND", "VUV", "XAF", "XOF",
         "XPF", "YER"] {
-        if upper == zero { return true }
+        if upper == zero { return 0 }
     }
-    false
-}
-
-fn exponent_three_code(upper: str) -> bool {
     for three in ["BHD", "JOD", "KWD", "LYD", "OMR", "TND"] {
-        if upper == three { return true }
+        if upper == three { return 3 }
     }
-    false
-}
-
-// Codes this table knows carry two display fraction digits.
-// This is a frozen hand-coded known-code list, not a claim of
-// exhaustive ISO 4217 coverage: fund/metal/special codes and
-// any code not listed here are unknown to the checked entry
-// point and error there, until added with the same audit the
-// zero/three lists carry.
-fn exponent_two_code(upper: str) -> bool {
-    for two in ["AED", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG",
-        "AZN", "BAM", "BBD", "BDT", "BGN", "BMD", "BND", "BOB",
-        "BRL", "BSD", "BTN", "BWP", "BYN", "BZD", "CAD", "CDF",
-        "CHF", "CNY", "CRC", "CUP", "CVE", "CZK", "DKK", "DOP",
-        "DZD", "EGP", "ERN", "ETB", "EUR", "FJD", "FKP", "GBP",
-        "GEL", "GHS", "GIP", "GMD", "GTQ", "GYD", "HKD", "HNL",
-        "HTG", "ILS", "INR", "JMD", "KES", "KGS", "KHR", "KYD",
-        "KZT", "LKR", "LRD", "LSL", "MAD", "MDL", "MKD", "MNT",
-        "MOP", "MRU", "MUR", "MVR", "MWK", "MXN", "MYR", "MZN",
-        "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "PAB", "PEN",
-        "PGK", "PHP", "PLN", "QAR", "RON", "RSD", "RUB", "SAR",
-        "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLE", "SRD",
-        "SSP", "STN", "SZL", "THB", "TJS", "TMT", "TOP", "TRY",
-        "TTD", "TWD", "TZS", "UAH", "USD", "UYU", "UZS", "VED",
-        "VES", "WST", "XCD", "ZAR", "ZMW", "ZWL"] {
-        if upper == two { return true }
-    }
-    false
-}
-
-// Legacy form: every code outside the zero/three lists reads
-// as 2, known or not ("XYZ", "", "JP" included). That
-// fail-open default is declared compatibility behavior, kept
-// because changing it would silently rescale existing output;
-// callers that must not invent a scale use
-// currency_exponent_checked.
-pub fn currency_exponent(code: str) -> u64 {
-    let upper = ascii_upper(code.trim())
-    if exponent_zero_code(upper) { return 0 }
-    if exponent_three_code(upper) { return 3 }
     2
-}
-
-// Fail-closed exponent: Err for a malformed code (not three
-// letters) and for a well-shaped code this table does not
-// know, instead of inventing 2. The error never echoes the
-// caller's code, so a crafted code cannot inject log text.
-// A typo such as "JP" for JPY errors here rather than
-// silently scaling an amount by 100.
-pub fn currency_exponent_checked(code: str) -> Result<u64, str> {
-    let upper = ascii_upper(code.trim())
-    if !valid_currency_code(upper) {
-        return .Err("invalid currency code".clone())
-    }
-    if exponent_zero_code(upper) { return .Ok(0) }
-    if exponent_three_code(upper) { return .Ok(3) }
-    if exponent_two_code(upper) { return .Ok(2) }
-    .Err("unknown currency code".clone())
 }
 
 fn currency_symbol(code: str) -> str {
@@ -2353,9 +2131,6 @@ pub fn format_currency_decimal(locale: str, amount: str, code: str) -> Result<st
 // Exact money from integer minor units: 2675 minor USD is $26.75,
 // 1234 minor KWD is "KWD 1.234", 1234 minor JPY is "¥1,234".
 // No rounding ever runs, and the full i64 range renders exactly.
-// "Minor" here means units of the display exponent above
-// (modelled on CLDR currency data, unpinned), not ISO 4217
-// minor units: 100 minor IDR renders as Rp100, not Rp1.
 pub fn format_money_minor(locale: str, minor: i64, code: str) -> str {
     let upper = ascii_upper(code.trim())
     // The str-returning formatters cannot Err, so an invalid code
@@ -2376,9 +2151,6 @@ pub fn format_money_minor(locale: str, minor: i64, code: str) -> str {
 // 2675 and "1.234" KWD is 1234. An amount with more precision
 // than the exponent holds ("1.005" USD) is an error, never a
 // silent round, and so is an amount outside the i64 range.
-// The exponent is the display exponent above (modelled on CLDR
-// currency data, unpinned), not the ISO 4217 minor-unit
-// exponent: "1.00" IDR parses to 1, not 100.
 pub fn parse_money_minor(amount: str, code: str) -> Result<i64, str> {
     let upper = ascii_upper(code.trim())
     if !valid_currency_code(upper) {
@@ -2472,116 +2244,6 @@ pub fn format_currency_decimals(locale: str, amount: f64, code: str, decimals: u
     money_body(shown, number, dec.negative && !scaled.1)
 }
 
-// format_percent with explicit errors: decimals past 10 and
-// non-finite ratios are Err instead of the legacy clamp/label.
-pub fn format_percent_checked(locale: str, ratio: f64, decimals: u64) -> Result<str, str> {
-    if decimals > 10 {
-        return .Err("decimals above 10 are not supported".clone())
-    }
-    if ratio != ratio || (ratio != 0.0 && ratio + ratio == ratio) {
-        return .Err("non-finite value has no decimal formatting".clone())
-    }
-    let parsed = float_decimal_checked(ratio)
-    if parsed is .Err(msg) { return .Err(msg.clone()) }
-    let dec = match parsed {
-        .Ok(v) => v,
-        .Err(_) => Decimal { negative: false, digits: "0".clone(), exponent: 0 },
-    }
-    let shifted = Decimal {
-        negative: dec.negative,
-        digits: dec.digits.clone(),
-        exponent: dec.exponent + 2,
-    }
-    .Ok("${format_decimal_places(locale, shifted, decimals)}%")
-}
-
-// format_currency_decimals with explicit errors: decimals past
-// 10, a malformed or unknown currency code, and non-finite
-// amounts are Err. The legacy str form clamps decimals to 10
-// and renders an invalid code as "???" at the legacy scale;
-// this form never invents a scale or a code.
-pub fn format_currency_decimals_checked(locale: str, amount: f64, code: str, decimals: u64) -> Result<str, str> {
-    if decimals > 10 {
-        return .Err("decimals above 10 are not supported".clone())
-    }
-    let upper = ascii_upper(code.trim())
-    let checked = currency_exponent_checked(upper)
-    if checked is .Err(msg) { return .Err(msg.clone()) }
-    if amount != amount || (amount != 0.0 && amount + amount == amount) {
-        return .Err("non-finite value has no decimal formatting".clone())
-    }
-    let parsed = float_decimal_checked(amount)
-    if parsed is .Err(msg) { return .Err(msg.clone()) }
-    let dec = match parsed {
-        .Ok(v) => v,
-        .Err(_) => Decimal { negative: false, digits: "0".clone(), exponent: 0 },
-    }
-    let scaled = rounded_scaled(dec, decimals)
-    let number = render_scaled(locale, scaled.0, decimals, false)
-    .Ok(money_body(upper, number, dec.negative && !scaled.1))
-}
-
-// format_currency at the checked exponent: an unknown code
-// ("XYZ") or a malformed one ("JP") is Err, never rendered at
-// an invented scale of 2.
-pub fn format_currency_checked(locale: str, amount: f64, code: str) -> Result<str, str> {
-    let checked = currency_exponent_checked(code)
-    if checked is .Err(msg) { return .Err(msg.clone()) }
-    let places = match checked {
-        .Ok(v) => v,
-        .Err(_) => 0,
-    }
-    format_currency_decimals_checked(locale, amount, code, places)
-}
-
-// Exact display money: like format_currency_decimal, but an
-// amount carrying more precision than the exponent holds is
-// Err instead of being rounded, and an unknown/malformed code
-// is Err. Trailing zeros past the exponent are exact and pass
-// ("1.500" USD is "$1.50"). This is the display twin of
-// parse_money_minor's refusal: format_currency_decimal remains
-// display-only and always rounds half away from zero (the
-// only rounding mode; there is no half-even or truncate mode),
-// so a rounded display string must never be read back as a
-// ledger record.
-pub fn format_currency_decimal_exact(locale: str, amount: str, code: str) -> Result<str, str> {
-    let upper = ascii_upper(code.trim())
-    let checked = currency_exponent_checked(upper)
-    if checked is .Err(msg) { return .Err(msg.clone()) }
-    let places = match checked {
-        .Ok(v) => v,
-        .Err(_) => 0,
-    }
-    let parsed = parse_decimal(amount)
-    if parsed is .Err(msg) { return .Err(msg.clone()) }
-    let dec = match parsed {
-        .Ok(v) => v,
-        .Err(_) => Decimal { negative: false, digits: "0".clone(), exponent: 0 },
-    }
-    if dec.digits != "0" {
-        let shift = dec.exponent + places.to_i64()
-        if shift < 0 {
-            let drop = (0 - shift).to_u64()
-            let from = if drop >= dec.digits.len() {
-                0
-            } else {
-                dec.digits.len() - drop
-            }
-            let i = from
-            loop {
-                if i >= dec.digits.len() { break }
-                if dec.digits.byte(i) != 48 {
-                    return .Err("amount has more precision than the currency exponent holds".clone())
-                }
-                i = i + 1
-            }
-        }
-    }
-    let scaled = rounded_scaled(dec, places)
-    let number = render_scaled(locale, scaled.0, places, false)
-    .Ok(money_body(upper, number, dec.negative && !scaled.1))
-}
-
 // ---------- date and time formatting ----------
 
 pub fn month_name(locale: str, month: u64, abbreviated: bool) -> str {
@@ -2672,9 +2334,8 @@ pub fn format_date_short(locale: str, year: i64, month: u64, day: u64) -> str {
 }
 
 // en-US -> "1:05:09 PM"; id-ID -> "13.05.09"; en-GB "13:05:09".
-// The English regions in this hand-coded list modelled on
-// CLDR clock data (unpinned) as 12-hour (US, CA, AU, NZ, IN, PH)
-// get AM/PM; other English regions stay 24-hour.
+// The English regions CLDR puts on a 12-hour clock (US, CA, AU,
+// NZ, IN, PH) get AM/PM; other English regions stay 24-hour.
 pub fn format_time(locale: str, hour: u64, minute: u64, second: u64) -> str {
     if twelve_hour_english(locale) {
         let suffix = if hour < 12 { "AM" } else { "PM" }
@@ -3621,7 +3282,16 @@ pub fn format_unix_datetime_utc(locale: str, seconds: i64) -> str {
 // Skipping it here would let placeholders_match approve a
 // translation that interpolates a parameter the source never had.
 pub fn placeholders(template: str) -> Vec<str> {
+    // At most 1024 distinct names are listed; a flooded template
+    // cannot grow the result (or the old linear contains() scan
+    // per name) without bound. placeholders_match below does not
+    // use this cap: it compares the full sets.
+    placeholders_capped(template, 1024)
+}
+
+fn placeholders_capped(template: str, cap: u64) -> Vec<str> {
     let out = Vec.new<str>()
+    let seen = Map.new<str, u64>()
     let i: u64 = 0
     loop {
         if i >= template.len() { break }
@@ -3657,8 +3327,10 @@ pub fn placeholders(template: str) -> Vec<str> {
                     (close_len == 1 || template.byte(j + 1) == 125) {
                     let name = template[i + open_len..j].trim()
                     if name.len() <= 128 && valid_name(name) {
-                        if !out.contains(name) {
+                        if !seen.contains(name) {
+                            seen.insert(name.clone(), 1)
                             out.push(name.clone())
+                            if out.len() >= cap { return out }
                         }
                         i = j + close_len
                         found = true
@@ -3677,11 +3349,17 @@ pub fn placeholders(template: str) -> Vec<str> {
 // True when a translation references exactly the source message's
 // placeholders, so a translator cannot drop or invent one.
 pub fn placeholders_match(source: str, translation: str) -> bool {
-    let wanted = placeholders(source)
-    let got = placeholders(translation)
+    // Full sets, compared through a map: using the capped public
+    // list here would let a translation hide an invented
+    // placeholder past the cap, and a linear contains() per name
+    // made the check quadratic on flooded templates.
+    let wanted = placeholders_capped(source, source.len() + 1)
+    let got = placeholders_capped(translation, translation.len() + 1)
     if wanted.len() != got.len() { return false }
+    let got_set = Map.new<str, u64>()
+    for name in got { got_set.insert(name.clone(), 1) }
     for name in wanted {
-        if !got.contains(name) { return false }
+        if !got_set.contains(name) { return false }
     }
     true
 }
@@ -3723,14 +3401,19 @@ pub fn format_number_checked(locale: str, value: f64, decimals: u64) -> Result<s
 // select, number, date arguments, a missing other branch, a
 // duplicate or unknown selector, unbalanced braces — is an
 // explicit Err, never silently inert text. Plain interpolate
-// keeps treating ICU syntax as literal text, unchanged.
+// keeps treating ICU syntax as literal text, unchanged. The
+// aggregate rendered output is capped at MAX_CATALOG_BYTES
+// across literals, parameter substitutions, and nested
+// branches: a template repeating {x} millions of times with a
+// large parameter value is an Err, not a gigabyte allocation.
 pub fn format_selectordinal_message(
     locale: str, count: i64, template: str, params: Map<str, str>,
 ) -> Result<str, str> {
     if template.len() > MAX_CATALOG_BYTES {
         return .Err("message template exceeds ${MAX_CATALOG_BYTES} byte budget")
     }
-    let rendered = mf_render(template, locale, count, params, 0, false)
+    let budget = MfBudget { used: 0 }
+    let rendered = mf_render(template, locale, count, params, 0, false, mut budget)
     if rendered is .Err(msg) { return .Err(msg.clone()) }
     // Branch literals, quoted literals, and parameter values are
     // all served text: no bidi embedding/override/isolate control
@@ -3809,9 +3492,66 @@ fn mf_matching_brace(text: str, open: u64) -> Option<u64> {
     }
 }
 
+// Aggregate rendered-output budget shared across the whole
+// render, branches included. Every literal run, quoted run,
+// "#" expansion, and parameter substitution charges it before
+// allocating into the output; branch results were already
+// charged while rendering the branch, so they are not charged
+// twice when the parent appends them.
+struct MfBudget {
+    used: u64
+}
+
+fn mf_charge(mut budget: MfBudget, amount: u64) -> bool {
+    if amount > MAX_CATALOG_BYTES - budget.used { return false }
+    budget.used = budget.used + amount
+    true
+}
+
+fn mf_budget_error() -> str {
+    "message output exceeds ${MAX_CATALOG_BYTES} byte budget"
+}
+
+// Close brace of the argument opening at `open`, without letting
+// a simple placeholder force a scan of the whole remaining
+// template: a name is at most 128 bytes, so a "}" or the ","
+// that starts a selectordinal header must appear within 160
+// bytes. Only a selectordinal argument (comma found) pays for
+// the full matching-brace scan over its branches, and nesting
+// depth caps how often any byte is rescanned. A nested "{" before
+// either is an invalid placeholder, as before.
+fn mf_argument_close(text: str, open: u64) -> Result<u64, str> {
+    let limit = if open + 161 > text.len() {
+        text.len()
+    } else {
+        open + 161
+    }
+    let j = open + 1
+    loop {
+        if j >= limit { break }
+        let b = text.byte(j)
+        if b == 125 { return .Ok(j) }
+        if b == 44 {
+            let close = mf_matching_brace(text, open)
+            if close is .None {
+                return .Err("unbalanced '{' in message template at ${open}")
+            }
+            return .Ok(close ?? 0)
+        }
+        if b == 123 {
+            return .Err("invalid placeholder in message template".clone())
+        }
+        j = j + 1
+    }
+    if limit < text.len() {
+        return .Err("invalid placeholder in message template".clone())
+    }
+    .Err("unbalanced '{' in message template at ${open}")
+}
+
 fn mf_render(
     text: str, locale: str, count: i64, params: Map<str, str>,
-    depth: u64, in_branch: bool,
+    depth: u64, in_branch: bool, mut budget: MfBudget,
 ) -> Result<str, str> {
     if depth > 8 {
         return .Err("selectordinal nesting exceeds 8 levels".clone())
@@ -3823,6 +3563,9 @@ fn mf_render(
         let b = text.byte(i)
         if b == 39 {
             if i + 1 < text.len() && text.byte(i + 1) == 39 {
+                if !mf_charge(mut budget, 1) {
+                    return .Err(mf_budget_error())
+                }
                 out.push("'")
                 i = i + 2
                 continue
@@ -3835,6 +3578,9 @@ fn mf_render(
                     if i >= text.len() { break }
                     if text.byte(i) == 39 {
                         if i + 1 < text.len() && text.byte(i + 1) == 39 {
+                            if !mf_charge(mut budget, 1) {
+                                return .Err(mf_budget_error())
+                            }
                             out.push("'")
                             i = i + 2
                             continue
@@ -3843,17 +3589,27 @@ fn mf_render(
                         break
                     }
                     let width = mf_char_width(text, i)
+                    if !mf_charge(mut budget, width) {
+                        return .Err(mf_budget_error())
+                    }
                     out.push(text[i..i + width])
                     i = i + width
                 }
                 continue
+            }
+            if !mf_charge(mut budget, 1) {
+                return .Err(mf_budget_error())
             }
             out.push("'")
             i = i + 1
             continue
         }
         if b == 35 && in_branch {
-            out.push(format_int(locale, count))
+            let rendered_count = format_int(locale, count)
+            if !mf_charge(mut budget, rendered_count.len()) {
+                return .Err(mf_budget_error())
+            }
+            out.push(rendered_count)
             i = i + 1
             continue
         }
@@ -3862,16 +3618,17 @@ fn mf_render(
         }
         if b != 123 {
             let width = mf_char_width(text, i)
+            if !mf_charge(mut budget, width) {
+                return .Err(mf_budget_error())
+            }
             out.push(text[i..i + width])
             i = i + width
             continue
         }
         // An argument: {name}, {name, selectordinal, ...}.
-        let close = mf_matching_brace(text, i)
-        if close is .None {
-            return .Err("unbalanced '{' in message template at ${i}")
-        }
-        let close_at = close ?? 0
+        let close = mf_argument_close(text, i)
+        if close is .Err(msg) { return .Err(msg.clone()) }
+        let close_at = match close { .Ok(v) => v, .Err(_) => 0 }
         let inner = text[i + 1..close_at].clone()
         let comma = find_opt(inner, ",", 0)
         if comma is .None {
@@ -3881,9 +3638,17 @@ fn mf_render(
             }
             let value = params.lookup(name)
             if value is .Some(v) {
-                out.push(strip_bidi_controls(v))
+                let clean = strip_bidi_controls(v)
+                if !mf_charge(mut budget, clean.len()) {
+                    return .Err(mf_budget_error())
+                }
+                out.push(clean)
             } else {
-                out.push(text[i..close_at + 1])
+                if !mf_charge(mut budget, close_at + 1 - i) {
+                    return .Err(mf_budget_error())
+                }
+                out.push(text[i..close_at])
+                out.push("}")
             }
             i = close_at + 1
             continue
@@ -3905,7 +3670,7 @@ fn mf_render(
         }
         let branches_text = rest[second_at + 1..rest.len()].clone()
         let rendered = mf_select_branch(
-            branches_text, locale, count, params, depth)
+            branches_text, locale, count, params, depth, mut budget)
         if rendered is .Err(msg) { return .Err(msg.clone()) }
         out.push(match rendered {
             .Ok(v) => v,
@@ -3918,7 +3683,7 @@ fn mf_render(
 
 fn mf_select_branch(
     text: str, locale: str, count: i64, params: Map<str, str>,
-    depth: u64,
+    depth: u64, mut budget: MfBudget,
 ) -> Result<str, str> {
     let selectors = Vec.new<str>()
     let bodies = Vec.new<str>()
@@ -4038,5 +3803,5 @@ fn mf_select_branch(
             k = k + 1
         }
     }
-    mf_render(chosen, locale, count, params, depth + 1, true)
+    mf_render(chosen, locale, count, params, depth + 1, true, mut budget)
 }

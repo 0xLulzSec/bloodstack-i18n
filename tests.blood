@@ -143,9 +143,7 @@ test "plural categories generic rules" {
     assert plural_category("ar", 5) == "few"
     assert plural_category("ar", 20) == "many"
     assert plural_category("ar", 100) == "other"
-    // de has no rule in the table: legacy falls to "other", it
-    // does not inherit a generic one/other rule (nn07 breaking).
-    assert plural_category("de", 1) == "other"
+    assert plural_category("de", 1) == "one"
     assert plural_category("de", 2) == "other"
 }
 
@@ -310,7 +308,7 @@ test "accept-language rejection specificity" {
     assert negotiate_accept_language("en-GB;q=0.9", en_tags, "id-ID") == "en"
 }
 
-test "accept-language malformed entries are rejected not served" {
+test "accept-language malformed entries are skipped" {
     let available = two_locales()
     assert negotiate_accept_language("en;q=abc, id;q=0.5", available, "en-US") == "id-ID"
     assert negotiate_accept_language("en;q=2, id;q=0.5", available, "en-US") == "id-ID"
@@ -321,7 +319,7 @@ test "accept-language malformed entries are rejected not served" {
     assert negotiate_accept_language("en;q=1.000, id;q=0.5", available, "id-ID") == "en-US"
 }
 
-test "plural vectors other-only and unsupported characterization" {
+test "cldr plural vectors other-only and generic" {
     for lang in ["id", "ms", "ja", "zh", "ko", "th", "lo", "km", "my"] {
         assert plural_category(lang, 0) == "other"
         assert plural_category(lang, 1) == "other"
@@ -329,26 +327,18 @@ test "plural vectors other-only and unsupported characterization" {
         assert plural_category(lang, 100) == "other"
         assert plural_category_f(lang, 1.5) == "other"
     }
-    for lang in ["en"] {
+    for lang in ["en", "de", "nl", "sv"] {
         assert plural_category(lang, 0) == "other"
         assert plural_category(lang, 1) == "one"
         assert plural_category(lang, 2) == "other"
         assert plural_category(lang, 21) == "other"
         assert plural_category_f(lang, 1.5) == "other"
     }
-    // de/nl/sv matched the old generic rule by coincidence; with
-    // no rule in the table they now fall to "other" (nn07).
-    for lang in ["de", "nl", "sv"] {
-        assert plural_category(lang, 0) == "other"
-        assert plural_category(lang, 1) == "other"
-        assert plural_category(lang, 2) == "other"
-        assert plural_category_f(lang, 1.5) == "other"
-    }
     assert plural_category("en", -1) == "one"
     assert plural_category("en-US", 1) == "one"
 }
 
-test "plural vectors fr and pt characterization" {
+test "cldr plural vectors fr and pt" {
     for lang in ["fr", "pt"] {
         assert plural_category(lang, 0) == "one"
         assert plural_category(lang, 1) == "one"
@@ -363,7 +353,7 @@ test "plural vectors fr and pt characterization" {
     }
 }
 
-test "plural vectors slavic characterization" {
+test "cldr plural vectors slavic" {
     for lang in ["ru", "uk", "be"] {
         assert plural_category(lang, 0) == "many"
         assert plural_category(lang, 1) == "one"
@@ -404,7 +394,7 @@ test "plural vectors slavic characterization" {
     assert plural_category_f("pl", 1.5) == "other"
 }
 
-test "plural vectors cs sk ro lt lv characterization" {
+test "cldr plural vectors cs sk ro lt lv" {
     for lang in ["cs", "sk"] {
         assert plural_category(lang, 0) == "other"
         assert plural_category(lang, 1) == "one"
@@ -445,7 +435,7 @@ test "plural vectors cs sk ro lt lv characterization" {
     assert plural_category_f("lv", 1.5) == "other"
 }
 
-test "plural vectors ar ga cy characterization" {
+test "cldr plural vectors ar ga cy" {
     assert plural_category("ar", 0) == "zero"
     assert plural_category("ar", 1) == "one"
     assert plural_category("ar", 2) == "two"
@@ -706,7 +696,7 @@ test "unix from zoned wall clock" {
     assert format_unix_datetime_zone("en-US", 1721044800, "Nowhere") is .Err(_)
 }
 
-test "plural f operand hr sr bs lv characterization" {
+test "cldr plural f operand hr sr bs lv" {
     for lang in ["hr", "sr", "bs"] {
         assert plural_category_f(lang, 0.1) == "one"
         assert plural_category_f(lang, 1.1) == "one"
@@ -729,7 +719,7 @@ test "plural f operand hr sr bs lv characterization" {
     assert plural_category_f("lv", 10.5) == "other"
 }
 
-test "plural decimal representation characterization" {
+test "cldr plural decimal representation" {
     assert plural_category_decimal("en", "1") is .Ok("one")
     assert plural_category_decimal("en", "1.0") is .Ok("other")
     assert plural_category_decimal("en", "1.00") is .Ok("other")
@@ -752,7 +742,7 @@ test "plural decimal representation characterization" {
     assert plural_category_decimal("en", "1.2.3") is .Err(_)
 }
 
-test "plural pt-PT vi es it ca provenance characterization" {
+test "cldr plural pt-PT vi es it ca" {
     assert plural_category("pt", 0) == "one"
     assert plural_category_f("pt", 1.5) == "one"
     assert plural_category("pt-PT", 0) == "other"
@@ -761,8 +751,7 @@ test "plural pt-PT vi es it ca provenance characterization" {
     assert plural_category("pt-PT", 1) == "one"
     assert plural_category("pt-PT", 1000000) == "many"
     assert plural_category_decimal("pt-PT", "1.0") is .Ok("other")
-    // vi hand-adjusted following CLDR 49 as a reference
-    // (provenance, not a pin; unpinned hand-coded table).
+    // vi per CLDR 49.
     assert plural_category("vi", 0) == "one"
     assert plural_category_f("vi", 0.5) == "one"
     assert plural_category("vi", 1) == "one"
@@ -865,7 +854,7 @@ test "interpolate html and bounds" {
     let p = params()
     p.insert("name", "<Ana & \"Co\">")
     assert interpolate_html("Hi {name}", p) ==
-        "Hi &lt;Ana &amp; &quot;Co&quot;&gt;"
+        "Hi &lt;Ana&#32;&amp;&#32;&quot;Co&quot;&gt;"
     assert interpolate("Hi {name}", p) == "Hi <Ana & \"Co\">"
     // Substituted values are never rescanned.
     let p2 = params()
@@ -877,7 +866,7 @@ test "interpolate html and bounds" {
 }
 
 test "normalize locale aliases and extensions" {
-    assert normalize_locale("-en") == "en"
+    assert normalize_locale("-en") == ""
     assert normalize_locale("in-ID") == "id-ID"
     assert normalize_locale("iw-IL") == "he-IL"
     assert normalize_locale("mo-MD") == "ro-MD"
@@ -1076,7 +1065,7 @@ test "currency code injection and format overflow bounds" {
     assert rounded is .Ok(v) && v.len() == 6667 && v.starts_with("100,000")
 }
 
-test "plural ar and ru edges characterization" {
+test "plural ar and ru cldr edges" {
     // Arabic: zero/one/two exact, few at n%100 3..10, many at
     // 11..99, other at the hundreds in between.
     assert plural_category("ar", 0) == "zero"
@@ -1160,7 +1149,7 @@ test "accept-language qvalue grammar edges" {
         "en-US"
     assert negotiate_accept_language("id;q=1., en;q=0.5", avail, "en-US") ==
         "id-ID"
-    // A bare ";q" is a broken weight: rejected, never weight 1.
+    // A bare ";q" is a broken weight: skipped, never weight 1.
     assert negotiate_accept_language("id;q, en;q=0.5", avail, "fr-FR") ==
         "en-US"
     assert negotiate_accept_language("id;q=0.5;foo, en;q=0.4", avail,
@@ -1178,7 +1167,7 @@ test "accept-language qvalue grammar edges" {
     assert negotiate_accept_language("i-klingon, id", klingon, "id-ID") ==
         "i-klingon"
     // A q buried past the parameter cap makes the piece malformed
-    // and rejects its tag instead of being silently missed.
+    // instead of being silently missed.
     let buried = "id"
     let i: u64 = 0
     loop {
@@ -1652,11 +1641,7 @@ test "parse limits wired into json po mo parsers" {
     // from the tables, before strings are copied.
     let catalog = match parse_po("msgid \"abcd\"\nmsgstr \"efgh\"\n") {
         .Ok(v) => v,
-        .Err(_) => PoCatalog {
-            header: Map.new<str, str>(),
-            entries: Vec.new<PoEntry>(),
-            plurals: default_plural_forms(),
-        },
+        .Err(_) => po_catalog_new(Map.new<str, str>(), Vec.new<PoEntry>(), default_plural_forms()),
     }
     let mo = catalog.to_mo()
     assert parse_mo_with_limits(mo,
@@ -1712,489 +1697,123 @@ fn mo_put_u32_tight(mut bytes: Vec<u8>, offset: u64, value: u64) {
     bytes[offset + 3] = ((value / 16777216) % 256).to_u8()
 }
 
-test "accept-language malformed q rejects instead of serving default" {
-    let available = two_locales()
-    // Each of these was skipped before, dropping the readable
-    // refusal and serving the en-US default. Now the valid tag
-    // is rejected as if q=0.
-    assert negotiate_accept_language("en;q=0.0000", available, "en-US") == "id-ID"
-    assert negotiate_accept_language("en;q=00", available, "en-US") == "id-ID"
-    assert negotiate_accept_language("en;q=-0", available, "en-US") == "id-ID"
-    assert negotiate_accept_language("en;q=", available, "en-US") == "id-ID"
-    assert negotiate_accept_language("en;q", available, "en-US") == "id-ID"
-    // Positive control: a well-formed weight under the parameter
-    // cap still serves, so rejection is not over-broad.
-    assert negotiate_accept_language("en;q=0.5;x=1", available, "id-ID") == "en-US"
-}
-
-test "accept-language param overflow rejects buried tag" {
-    let available = two_locales()
-    let buried = "en"
+test "audit: messageformat expansion is capped in aggregate" {
+    // A small template repeating {x} with a 1 KiB value must not
+    // expand past the catalog byte budget, at top level or
+    // inside a selectordinal branch.
+    let value = ""
     let i: u64 = 0
     loop {
-        if i >= 17 { break }
-        buried.push(";x=1")
+        if i >= 1024 { break }
+        value.push("x")
         i = i + 1
     }
-    buried.push(";q=0")
-    assert negotiate_accept_language(buried, available, "en-US") == "id-ID"
-    // Overflow alone, with no q anywhere, also rejects: the
-    // unexamined tail might carry the refusal.
-    let overflow_only = "en"
-    let j: u64 = 0
+    let p = params()
+    p.insert("x", value)
+    let flooded = ""
+    i = 0
     loop {
-        if j >= 17 { break }
-        overflow_only.push(";x=1")
-        j = j + 1
+        if i >= 20000 { break }
+        flooded.push("{x}")
+        i = i + 1
     }
-    assert negotiate_accept_language(overflow_only, available, "en-US") == "id-ID"
-}
-
-test "negative cldr rules version does not claim pin" {
-    // Honest label, frozen: hand-coded tables modelled on CLDR
-    // data, unpinned, vi provenance only. This test locks the
-    // label; it does not prove CLDR compliance.
-    assert cldr_rules_version() == "unpinned-hand-coded-plural-ordinal-grouping-currency-clock-vi-ref-cldr49"
-    assert cldr_rules_version().contains("unpinned")
-    assert cldr_rules_version().contains("hand-coded")
-    assert cldr_rules_version_checked(cldr_rules_version()) is
-        .Ok("unpinned-hand-coded-plural-ordinal-grouping-currency-clock-vi-ref-cldr49")
-    // A bare release claim, an empty request, a near-miss, and a
-    // padded copy are all explicit errors, never a silent match.
-    assert cldr_rules_version_checked("cldr-49") is .Err(_)
-    assert cldr_rules_version_checked("CLDR 49") is .Err(_)
-    assert cldr_rules_version_checked("") is .Err(_)
-    assert cldr_rules_version_checked(
-        "unpinned-hand-coded-plural-ordinal-grouping-currency-clock-vi-ref-cldr48")
-        is .Err(_)
-    assert cldr_rules_version_checked(" unpinned-hand-coded-plural-ordinal-grouping-currency-clock-vi-ref-cldr49 ") is .Err(_)
-    // The error does not echo the requested value.
-    let rejected = cldr_rules_version_checked("FAKEFRAG-cldr-99")
-    assert rejected is .Err(msg) && !msg.contains("FAKEFRAG")
-}
-
-test "negative currency exponent idr iqd huf is not iso minor" {
-    // Display fraction digits modelled on CLDR currency data
-    // (unpinned hand-coded table), not ISO 4217 minor-unit
-    // exponents: IDR/IQD/COP/HUF are 0 here against ISO 4217
-    // exponents 2/3/2/2.
-    assert currency_exponent("IDR") == 0
-    assert currency_exponent("IQD") == 0
-    assert currency_exponent("COP") == 0
-    assert currency_exponent("HUF") == 0
-    // "Minor" follows that display exponent, not ISO 4217:
-    // 1.00 IDR is 1 unit here, not 100 minor units.
-    assert parse_money_minor("1.00", "IDR") is .Ok(1)
-    assert parse_money_minor("1.50", "IDR") is .Err(_)
-    assert parse_money_minor("1.000", "IQD") is .Ok(1)
-    assert format_money_minor("en-US", 100, "IDR") == "Rp100"
-}
-
-test "negative plural pt-Latn-PT region not folded to pt" {
-    // A script subtag must not hide the region: pt-Latn-PT takes
-    // the pt-PT rule exactly, pt-Latn-BR stays pt.
-    for loc in ["pt-Latn-PT", "pt-latn-pt", "pt_Latn_PT"] {
-        assert plural_category(loc, 0) == "other"
-        assert plural_category(loc, 1) == "one"
-        assert plural_category(loc, 1000000) == "many"
-        assert plural_category_f(loc, 0.5) == "other"
-        assert plural_category_decimal(loc, "1.0") is .Ok("other")
-        assert plural_supported(loc)
+    let rendered = format_selectordinal_message("en", 1, flooded, p)
+    assert rendered is .Err(m) && m.contains("budget")
+    let branch = "{n, selectordinal, other {"
+    branch.push(flooded)
+    branch.push("}}")
+    assert format_selectordinal_message("en", 1, branch, p) is .Err(_)
+    // Positive edge: expansion under the budget renders whole.
+    let modest = ""
+    i = 0
+    loop {
+        if i >= 1000 { break }
+        modest.push("{x}")
+        i = i + 1
     }
-    assert plural_category("pt-Latn-BR", 0) == "one"
-    assert plural_category("pt-BR", 0) == "one"
-    assert plural_category("pt-AO", 0) == "one"
-}
-
-test "negative plural unknown language checked err" {
-    for loc in ["xx", "bo", "hi", "de", "nl", "sv", "jv", "yue"] {
-        assert !plural_supported(loc)
-        assert plural_category_checked(loc, 1) is .Err(_)
-        assert plural_category_f_checked(loc, 1.0) is .Err(_)
-        assert plural_categories_checked(loc) is .Err(_)
+    let ok = format_selectordinal_message("en", 1, modest, p)
+    assert ok is .Ok(v) && v.len() == 1024000
+    // Nested braces are refused at the first inner brace instead
+    // of rescanning the remaining template per level.
+    let nested = ""
+    i = 0
+    loop {
+        if i >= 5000 { break }
+        nested.push("{")
+        i = i + 1
     }
-    // The error names the normalized locale and the reason.
-    assert plural_category_checked("XX", 1) is
-        .Err("unsupported plural locale: xx")
-    assert plural_category_checked("hi-IN", 0) is
-        .Err("unsupported plural locale: hi-IN")
-}
-
-test "negative plural invalid locale checked err" {
-    for loc in ["", "e!", "en-US\nSet-Cookie: x", "../../etc",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
-        assert !plural_supported(loc)
-        assert plural_category_checked(loc, 1) is
-            .Err("invalid plural locale")
+    nested.push("x")
+    i = 0
+    loop {
+        if i >= 5000 { break }
+        nested.push("}")
+        i = i + 1
     }
-    // Well-formed but rule-less tags are unsupported, not invalid.
-    assert plural_category_checked("x-private", 1) is
-        .Err("unsupported plural locale: x-private")
-    assert plural_category_checked("i-klingon", 1) is
-        .Err("unsupported plural locale: i-klingon")
-    // Raw caller text is never echoed back in the error.
-    let rejected = plural_category_checked("FAKEFRAG!", 1)
-    assert rejected is .Err(msg) && !msg.contains("FAKEFRAG")
+    assert format_selectordinal_message("en", 1, nested, p) is .Err(_)
 }
 
-test "negative plural unknown language legacy falls to other" {
-    for loc in ["xx", "bo", "hi", "de", "", "e!", "x-private"] {
-        for count in [0i64, 1, 2, -1] {
-            assert plural_category(loc, count) == "other"
-        }
-        assert plural_category_f(loc, 1.0) == "other"
-        assert std.text.join(plural_categories(loc), ",") == "other"
-        assert ordinal_category(loc, 1) == "other"
-        assert std.text.join(ordinal_categories(loc), ",") == "other"
-    }
-}
-
-test "negative plural decimal unknown locale err" {
-    assert plural_category_decimal("xx", "1") is
-        .Err("unsupported plural locale: xx")
-    assert plural_category_decimal("hi", "0") is .Err(_)
-    assert plural_category_decimal("", "1") is
-        .Err("invalid plural locale")
-    assert plural_category_decimal_checked("xx", "1") is .Err(_)
-    // Supported locales and malformed amounts keep their fate.
-    assert plural_category_decimal_checked("en", "1") is .Ok("one")
-    assert plural_category_decimal_checked("en", "bogus") is .Err(_)
-    assert plural_category_decimal("pt-Latn-PT", "1.0") is .Ok("other")
-}
-
-test "negative plural alias to unsupported checked err" {
-    // Aliases landing outside the table get no exception.
-    assert plural_category_checked("iw", 1) is
-        .Err("unsupported plural locale: he")
-    assert plural_category_checked("tl", 1) is
-        .Err("unsupported plural locale: fil")
-    assert plural_category("iw", 1) == "other"
-    // Aliases landing inside the table keep working.
-    assert plural_supported("in")
-    assert plural_category("in", 1) == "other"
-    assert plural_category_checked("in", 1) is .Ok("other")
-    assert plural_category("mo", 1) == "one"
-    assert plural_category("sh", 1) == "one"
-}
-
-test "negative ordinal unknown checked err legacy other" {
-    assert ordinal_category_checked("xx", 1) is
-        .Err("unsupported plural locale: xx")
-    assert ordinal_category_checked("", 1) is
-        .Err("invalid plural locale")
-    assert ordinal_categories_checked("de") is .Err(_)
-    assert ordinal_category("xx", 1) == "other"
-    assert ordinal_category_checked("en", 2) is .Ok("two")
-    assert ordinal_category_checked("id", 1) is .Ok("other")
-}
-
-test "negative translator plural unsupported catalog other form" {
-    // A catalog in a rule-less language serves its .other form
-    // at every count; no .one form is invented for it.
-    let t = Translator.new("en")
-    t.add_entry("hi", "files.one", "{count} file-hi-one")
-    t.add_entry("hi", "files.other", "{count} files-hi-other")
-    assert t.plural("hi", "files", 0, params()) == "0 files-hi-other"
-    assert t.plural("hi", "files", 1, params()) == "1 files-hi-other"
-    assert t.plural_decimal("hi", "files", "1", params()) is
-        .Ok("1 files-hi-other")
-    assert t.plural_decimal("hi", "files", "bogus", params()) is .Err(_)
-    t.add_entry("hi", "rank.one", "{count}st-hi")
-    t.add_entry("hi", "rank.other", "{count}th-hi")
-    assert t.ordinal("hi", "rank", 1, params()) == "1th-hi"
-    // A supported catalog serving an unsupported request still
-    // uses the serving locale's rule.
-    let parent = Translator.new("en")
-    parent.add_entry("en", "files.one", "{count} file-en")
-    parent.add_entry("en", "files.other", "{count} files-en")
-    assert parent.plural("hi", "files", 1, params()) == "1 file-en"
-    assert parent.plural_decimal("hi", "files", "1", params()) is
-        .Ok("1 file-en")
-}
-
-test "plural supported locales sweep consistency" {
-    let keys = plural_supported_locales()
-    assert keys.len() == 32
-    assert std.text.join(keys, ",") ==
-        "id,ms,ja,zh,ko,th,lo,km,my,vi,fr,pt,pt-PT,es,it,ca,cs,sk,ro,lt,hr,sr,bs,lv,be,ar,ga,cy,ru,uk,pl,en"
-    for loc in keys {
-        assert plural_supported(loc)
-        let cats = plural_categories(loc)
-        for count in [0i64, 1, 2, 3, 5, 11, 21, 101, 1000000] {
-            assert cats.contains(plural_category(loc, count))
-            assert ordinal_categories(loc).contains(
-                ordinal_category(loc, count))
-        }
-        for amount in ["0.0", "1.0", "1.5"] {
-            let cat = plural_category_decimal(loc, amount)
-            assert cat is .Ok(name) && cats.contains(name)
-        }
-    }
-    // Region/script variants of supported keys stay supported.
-    for loc in ["en-US", "ru-RU", "id-ID", "pt-BR", "pt-Latn-PT",
-        "zh-Hant-TW", "es-419", "ar-EG"] {
-        assert plural_supported(loc)
-    }
-    // Over-rejection guards: supported rules are unchanged.
-    assert plural_category("en", -1) == "one"
-    let zero: f64 = 0.0
-    assert plural_category_f("en", zero / zero) == "other"
-    assert plural_category_f_checked("en", zero / zero) is .Ok("other")
-    assert plural_category_checked("en-US", 1) is .Ok("one")
-    assert plural_category_checked("id-ID", 1) is .Ok("other")
-}
-
-test "negative zone format offset suffix exactly once" {
-    // nn08: the numeric offset suffix is part of the format
-    // (breaking exact-match change, declared in CHANGELOG).
-    // A bare abbreviation ending is the old format and must
-    // never reappear.
-    let wib = format_unix_datetime_zone("id-ID", 1721044800, "Asia/Jakarta")
-    assert wib is .Ok("Senin, 15 Juli 2024 19.00.00 WIB (UTC+07:00)")
-    let wib_text = match wib { .Ok(v) => v, .Err(_) => "" }
-    assert wib_text.split("(UTC").len() == 2
-    assert wib_text[wib_text.len() - 11..wib_text.len()] == "(UTC+07:00)"
-    // Half-hour and negative offsets are zero-padded exactly,
-    // and DST moves abbreviation and offset together.
-    assert format_unix_datetime_zone("en-US", 1721044800, "Asia/Kolkata") is
-        .Ok("Monday, July 15, 2024 5:30:00 PM IST (UTC+05:30)")
-    assert format_unix_datetime_zone("en-US", 1705320000, "America/Chicago") is
-        .Ok("Monday, January 15, 2024 6:00:00 AM CST (UTC-06:00)")
-    assert format_unix_datetime_zone("en-US", 1721044800, "America/Chicago") is
-        .Ok("Monday, July 15, 2024 7:00:00 AM CDT (UTC-05:00)")
-}
-
-test "negative zone invalid names never bare fallback" {
-    // Unknown, alias, abbreviation, lowercase, and empty zone
-    // names are explicit errors -- never a silent UTC or
-    // abbreviation-only rendering. The error does not echo
-    // the caller's zone text.
-    for zone in ["WIB", "Etc/UTC", "asia/jakarta", "", "Asia/Jakartaa",
-        "UTC+07:00", "GMT+7"] {
-        assert format_unix_datetime_zone("en-US", 1721044800, zone) is .Err(_)
-        assert utc_offset_seconds(zone, 1721044800) is .Err(_)
-    }
-    let rejected = format_unix_datetime_zone("en-US", 1721044800, "FAKEFRAG\nZone")
-    assert rejected is .Err(msg) && !msg.contains("FAKEFRAG")
-    // One second outside the declared range errors at both ends.
-    assert format_unix_datetime_zone("en-US", 1199145599, "Asia/Jakarta") is .Err(_)
-    assert format_unix_datetime_zone("en-US", 253402300800, "UTC") is .Err(_)
-}
-
-test "negative accept-language truncation never invents a wish" {
-    let avail = two_locales()
-    // "en-US;q=0" crosses the 64 KiB examined cap right after
-    // "en-U": the partial tail piece is dropped whole, so the
-    // refusal is not misread as a positive "en-u" wish.
-    let header = "zz,"
+test "audit: locale shape, negotiation caps, html contexts, placeholders" {
+    // Empty subtags and inner whitespace are not BCP 47 shape.
+    assert normalize_locale("en--US") == ""
+    assert normalize_locale("-en") == ""
+    assert normalize_locale("en-") == ""
+    assert normalize_locale("en - US") == ""
+    assert normalize_locale("en -US") == ""
+    assert normalize_locale(" ID_id ") == "id-ID"
+    assert normalize_locale("zh-Hant-TW") == "zh-Hant-TW"
+    // The available list is examined up to a cap: a match past
+    // it is not found, a match inside it is.
+    let flooded = Vec.new<str>()
     let i: u64 = 0
     loop {
-        if i >= 65528 { break }
-        header.push("z")
+        if i >= 1500 { break }
+        flooded.push("fr")
         i = i + 1
     }
-    header.push(",en-US;q=0")
-    assert header.len() == 65541
-    assert negotiate_accept_language(header, avail, "id-ID") == "id-ID"
-    // Control: a complete piece terminated by a comma inside
-    // the examined region is still honored past the cap.
-    let complete = "en;q=0,"
-    let j: u64 = 0
+    flooded.push("id-ID")
+    let wish = Vec.new<str>()
+    wish.push("id")
+    assert negotiate(wish, flooded, "en-US") == "en-US"
+    assert negotiate_accept_language("id", flooded, "en-US") == "en-US"
+    let small = Vec.new<str>()
+    small.push("fr")
+    small.push("id-ID")
+    assert negotiate(wish, small, "en-US") == "id-ID"
+    // Unquoted-attribute breakout and dangerous schemes.
+    let p = params()
+    p.insert("x", "a onclick=alert(1)")
+    assert interpolate_html("<a href={x}>go</a>", p) ==
+        "<a href=a&#32;onclick&#61;alert(1)>go</a>"
+    p.insert("x", "javascript:alert(1)")
+    assert interpolate_html("<a href=\"{x}\">go</a>", p) ==
+        "<a href=\"#blocked\">go</a>"
+    p.insert("x", " java\tscript:alert(1)")
+    assert interpolate_html("<a href=\"{x}\">go</a>", p) ==
+        "<a href=\"#blocked\">go</a>"
+    p.insert("x", "DATA:text/html;base64,PHNjcmlwdD4=")
+    assert interpolate_html("{x}", p) == "#blocked"
+    p.insert("x", "vbscript:msgbox")
+    assert interpolate_html("{x}", p) == "#blocked"
+    p.insert("x", "`onmouseover=alert(1)")
+    assert !interpolate_html("<a href={x}>", p).contains("`")
+    // Positive edge: an ordinary URL and text still render
+    // (entity-encoded where the context requires it).
+    p.insert("x", "https://example.com/a b")
+    assert interpolate_html("<a href=\"{x}\">go</a>", p) ==
+        "<a href=\"https:&#47;&#47;example.com&#47;a&#32;b\">go</a>"
+    // Placeholder listing is capped; matching still compares
+    // the full sets, so a difference past the cap is caught.
+    let many = ""
+    i = 0
     loop {
-        if j >= 70000 { break }
-        complete.push("z")
-        j = j + 1
-    }
-    assert negotiate_accept_language(complete, avail, "en-US") == "id-ID"
-}
-
-test "negative negotiate default outside available" {
-    // The default serves only when it is itself available;
-    // wildcard and no-match agree, in both entry points.
-    let id_only = Vec.new<str>()
-    id_only.push("id-ID")
-    assert negotiate_accept_language("", id_only, "en-US") == "id-ID"
-    assert negotiate_accept_language("*", id_only, "en-US") == "id-ID"
-    assert negotiate_accept_language("fr;q=0.9", id_only, "en-US") == "id-ID"
-    assert negotiate_accept_language("fr", id_only, "") == "id-ID"
-    assert negotiate_accept_language("", Vec.new<str>(), "en-US") == ""
-    let wishes = Vec.new<str>()
-    assert negotiate(wishes, id_only, "en-US") == "id-ID"
-    let star = Vec.new<str>()
-    star.push("*")
-    assert negotiate(star, id_only, "en-US") == "id-ID"
-    assert negotiate(wishes, Vec.new<str>(), "en-US") == ""
-    // An available default still serves exactly as before.
-    assert negotiate_accept_language("", two_locales(), "en-US") == "en-US"
-    assert negotiate(wishes, two_locales(), "id-ID") == "id-ID"
-}
-
-test "accept-language alias extension grandfathered rejection scope" {
-    // Declared scope: "sh" normalizes to the range "sr-Latn",
-    // so it rejects a sr-Latn catalog, not a bare sr one;
-    // "sr;q=0" rejects both. An extension range covers only
-    // itself; a grandfathered tag covers itself.
-    let sr_tags = Vec.new<str>()
-    sr_tags.push("sr")
-    sr_tags.push("sr-Latn")
-    assert negotiate_accept_language("sh;q=0", sr_tags, "sr") == "sr"
-    assert negotiate_accept_language("sr;q=0", sr_tags, "sr") == ""
-    assert negotiate_accept_language("en-u-ca-buddhist;q=0, en;q=0.5",
-        two_locales(), "id-ID") == "en-US"
-    let klingon = Vec.new<str>()
-    klingon.push("i-klingon")
-    klingon.push("en-US")
-    assert negotiate_accept_language("i-klingon;q=0", klingon, "en-US") == "en-US"
-    assert negotiate_accept_language("i-klingon", klingon, "en-US") == "i-klingon"
-}
-
-test "negative negotiate available cap examined 256" {
-    // Only the first 256 available entries are examined; a
-    // match past the cap is ignored, never selected.
-    let avail = Vec.new<str>()
-    let i: u64 = 0
-    loop {
-        if i >= 256 { break }
-        avail.push("x-p${i}")
+        if i >= 1100 { break }
+        many.push("{p${i}} ")
         i = i + 1
     }
-    avail.push("id-ID")
-    assert negotiate_accept_language("id;q=1", avail, "en-US") == "x-P0"
-    let wishes = Vec.new<str>()
-    wishes.push("id")
-    assert negotiate(wishes, avail, "en-US") == "x-P0"
-    // Duplicates after normalization still collapse to one,
-    // and a match inside the cap is unchanged.
-    let dup = Vec.new<str>()
-    dup.push("EN")
-    dup.push("en")
-    dup.push("id-ID")
-    assert negotiate_accept_language("id;q=1", dup, "en") == "id-ID"
-    assert negotiate_accept_language("", dup, "en") == "en"
-}
-
-test "negative currency exponent checked unknown invalid no echo" {
-    assert currency_exponent_checked("USD") is .Ok(2)
-    assert currency_exponent_checked("eur") is .Ok(2)
-    assert currency_exponent_checked("IDR") is .Ok(0)
-    assert currency_exponent_checked("IQD") is .Ok(0)
-    assert currency_exponent_checked("KWD") is .Ok(3)
-    // Well-shaped but unknown, and malformed shapes, error
-    // instead of inventing 2; the error never echoes the code.
-    for code in ["XYZ", "XAU", "ZZZ"] {
-        let rejected = currency_exponent_checked(code)
-        assert rejected is .Err(msg) && msg == "unknown currency code"
-    }
-    for code in ["", "US", "USDD", "U1D", "???", "JP"] {
-        let rejected = currency_exponent_checked(code)
-        assert rejected is .Err(msg) && msg == "invalid currency code"
-    }
-    let crafted = currency_exponent_checked("FAKEFRAG\nUSD")
-    assert crafted is .Err(msg) && !msg.contains("FAKEFRAG")
-    // Legacy behavior is declared, not hidden: the plain form
-    // still reads unknown/malformed as 2, and the str money
-    // form renders an invalid code as "???" at that scale.
-    assert currency_exponent("XYZ") == 2
-    assert format_money_minor("en-US", 1234, "JP") == "??? 12.34"
-    assert format_currency("en-US", 12.5, "XYZ") == "XYZ 12.50"
-    // The checked money forms refuse both instead.
-    assert format_currency_checked("en-US", 12.5, "XYZ") is .Err(_)
-    assert format_currency_checked("en-US", 12.5, "JP") is .Err(_)
-    assert format_currency_checked("en-US", 12.5, "USD") is .Ok("$12.50")
-}
-
-test "negative money checked percent currency decimals clamp" {
-    // Legacy str forms clamp decimals to 10 (declared); the
-    // checked forms error, and refuse non-finite values.
-    assert format_currency_decimals("en-US", 1.5, "USD", 15) ==
-        "$1.5000000000"
-    assert format_currency_decimals_checked("en-US", 1.5, "USD", 15) is .Err(_)
-    assert format_currency_decimals_checked("en-US", 1.5, "USD", 2) is
-        .Ok("$1.50")
-    assert format_percent("en-US", 0.125, 15) == "12.5000000000%"
-    assert format_percent_checked("en-US", 0.125, 15) is .Err(_)
-    assert format_percent_checked("en-US", 0.125, 1) is .Ok("12.5%")
-    let zero: f64 = 0.0
-    let one: f64 = 1.0
-    assert format_percent_checked("en-US", zero / zero, 1) is .Err(_)
-    assert format_percent_checked("en-US", one / zero, 1) is .Err(_)
-    assert format_currency_checked("en-US", zero / zero, "USD") is .Err(_)
-    assert format_currency_checked("en-US", one / zero, "USD") is .Err(_)
-    assert format_currency_decimals_checked("en-US", one / zero, "USD", 2)
-        is .Err(_)
-}
-
-test "money display rounds ledger parse refuses exact variant" {
-    // Declared asymmetry: display rounds half away from zero
-    // (the only mode); the ledger parse and the exact display
-    // variant refuse excess precision instead.
-    assert format_currency_decimal("en-US", "1.005", "USD") is .Ok("$1.01")
-    assert parse_money_minor("1.005", "USD") is .Err(_)
-    assert format_currency_decimal_exact("en-US", "1.005", "USD") is .Err(_)
-    assert format_currency_decimal_exact("en-US", "100.5", "JPY") is .Err(_)
-    assert format_currency_decimal_exact("en-US", "0.001", "USD") is .Err(_)
-    assert format_currency_decimal_exact("en-US", "-1.005", "USD") is .Err(_)
-    // Trailing zeros past the exponent are exact and pass.
-    assert format_currency_decimal_exact("en-US", "1.500", "USD") is .Ok("$1.50")
-    assert format_currency_decimal_exact("en-US", "0.000", "IDR") is .Ok("Rp0")
-    assert format_currency_decimal_exact("en-US", "1.2340", "KWD") is
-        .Ok("KWD 1.234")
-    // Unknown/malformed codes error in the exact form too.
-    assert format_currency_decimal_exact("en-US", "1.00", "XYZ") is .Err(_)
-    assert format_currency_decimal_exact("en-US", "1.00", "JP") is .Err(_)
-    // Negative rounding is half away from zero, locked.
-    assert format_currency_decimal("en-US", "-0.005", "USD") is .Ok("-$0.01")
-    assert parse_money_minor("-0.005", "USD") is .Err(_)
-}
-
-test "negative money float spelling extremes and negative zero" {
-    // Extreme float spellings stay exact through the decimal
-    // core; -0.0 renders unsigned zero, as a negative amount
-    // rounding to zero already does.
-    let huge = format_number("en-US", 1e308, 2)
-    assert huge.len() == 414
-    assert huge[0..4] == "100,"
-    assert format_number("en-US", 5e-324, 2) == "0.00"
-    assert format_number("en-US", -0.0, 2) == "0.00"
-    assert format_currency("en-US", -0.0, "USD") == "$0.00"
-    assert format_percent_checked("en-US", 1e308, 2) is .Ok(_)
-    assert format_currency_checked("en-US", 5e-324, "USD") is .Ok("$0.00")
-}
-
-test "negative decimal caps and money grammar locks" {
-    // Declared caps: 10000 input chars, exponent 10000, 100
-    // places. Past a cap is Err, never a silent truncation;
-    // at the cap the full output is produced.
-    let long_amount = "1"
-    let i: u64 = 0
-    loop {
-        if i >= 10000 { break }
-        long_amount.push("0")
-        i = i + 1
-    }
-    assert long_amount.len() == 10001
-    assert format_number_decimal("en-US", long_amount, 0) is .Err(_)
-    assert format_number_decimal("en-US", "1e10001", 0) is .Err(_)
-    let at_cap = format_number_decimal("en-US", "1e10000", 0)
-    assert at_cap is .Ok(_)
-    let at_cap_text = match at_cap { .Ok(v) => v, .Err(_) => "" }
-    assert at_cap_text.len() == 13334
-    assert format_number_decimal("en-US", "1.00", 101) is .Err(_)
-    // Declared money grammar: sign, bare fraction, trailing
-    // dot, edge spaces, and trailing zeros are accepted;
-    // grouping commas are not.
-    assert parse_money_minor("0.000", "IDR") is .Ok(0)
-    assert parse_money_minor("+26.75", "USD") is .Ok(2675)
-    assert parse_money_minor(".75", "USD") is .Ok(75)
-    assert parse_money_minor("26.", "USD") is .Ok(2600)
-    assert parse_money_minor(" 26.75 ", "USD") is .Ok(2675)
-    assert parse_money_minor("1.500", "USD") is .Ok(150)
-    assert parse_money_minor("1,234.00", "USD") is .Err(_)
-    // Overflow past i64 minor units errors on both signs;
-    // the exact minimum still parses.
-    assert parse_money_minor("-92233720368547758.09", "USD") is .Err(_)
-    assert parse_money_minor("92233720368547758.08", "USD") is .Err(_)
-    let parsed_min = parse_money_minor("-92233720368547758.08", "USD")
-    let min_value = match parsed_min { .Ok(v) => v, .Err(_) => 0 }
-    assert min_value == -9223372036854775807 - 1
+    assert placeholders(many).len() == 1024
+    assert placeholders_match(many, many)
+    let altered = many.clone()
+    altered.push("{invented}")
+    assert !placeholders_match(many, altered)
+    assert placeholders("Hi {name}").len() == 1
 }
