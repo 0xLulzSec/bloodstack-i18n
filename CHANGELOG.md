@@ -5,6 +5,55 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Differential review round 4 (security): `format_selectordinal_message`
+  no longer traps on non-ASCII literal text (branch, quoted, or
+  outer) and strips bidi controls from the whole rendered message;
+  exact selectors canonicalize (`=01` matches 1, `=-0` matches 0,
+  `=1` with `=01` is a duplicate). Bidi stripping now also covers
+  `interpolate` template literals and key/msgid/plural fallback
+  text. Error messages no longer echo caller or catalog text
+  (invalid locale/currency/amount/zone, duplicate keys and
+  entries, Plural-Forms and message-format errors), closing
+  log/header injection through crafted inputs. Accept-Language
+  examination is capped at 64 KiB and a parameter-flooded piece is
+  rejected without scanning its remaining segments; wish lists
+  examine at most 256 entries, fallback lists at most 32, and the
+  fallback chain at most 128 entries. Generated PO comment, flag,
+  reference, and header lines have control bytes and bidi controls
+  neutralized so a crafted catalog cannot inject directives into
+  `to_po` output. Breaking: error message text changes (the echoed
+  input is gone), served fallback/template text loses bidi
+  controls, and inputs past the new examination caps are ignored.
+- Differential review round 3: bidi embedding/override/isolate
+  controls (U+202A–U+202E, U+2066–U+2069) are stripped from
+  translations entering the translator, from gettext text as it is
+  served, and from substituted parameter values
+  (`strip_bidi_controls`/`contains_bidi_control` added; directional
+  marks stay, parsed gettext entries keep their original forms);
+  `add_locales_json` loads a multi-locale bundle atomically and
+  rejects a locale named twice after normalization (`en`/`EN`,
+  `en-US`/`en_US`, `in`/`id`); Accept-Language qvalues follow the
+  RFC 7231 grammar (`q=0.` rejects, `q=1.` is full weight), a bare
+  `;q` is malformed instead of weight 1, grandfathered ranges
+  (`i-klingon`) parse, and the header is scanned with piece and
+  parameter caps instead of split whole; date order and clock
+  follow language/region subtags (`en-US-u-nu-latn` stays US,
+  `en-CA` is ISO order on a 12-hour clock) and the checked date
+  formatters error on locales whose names they lack; Indian
+  grouping (`1,23,45,678`) applies to `en-IN` and the CLDR
+  languages carrying the pattern, with `kn-IN`/`ur-IN` staying
+  three-digit; CLDR ordinal categories (`ordinal_category`,
+  `ordinal_categories`, `Translator.ordinal`) and the ICU
+  `selectordinal` message subset (`format_selectordinal_message`,
+  exact `=N` selectors, `#`, nesting, apostrophe quoting, explicit
+  errors for other ICU types) are supported; plural fixes from an
+  ICU differential: lv trailing `.0` keeps its integer category
+  (`"1.0"` one, `"11.0"` zero) and ca `"1.0"` is `other`.
+  Breaking: served text loses bidi controls it previously kept,
+  checked date/time formatters now error for non-en/id locales,
+  `en-CA`/`en-AU`/`en-NZ`/`en-IN`/`en-PH` times and Indian-grouping
+  locales render differently, and `supported_date_locales` lists
+  `en-GB`/`en-CA` as well.
 - Differential review round 2: `placeholders` scans exactly like
   `interpolate`, so a nested placeholder inside an invalid brace
   group (`{x {secret}}`) is reported instead of letting

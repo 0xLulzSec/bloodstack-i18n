@@ -907,3 +907,78 @@ test "mo offset overflow and header form variants rejected" {
     }
     assert parse_mo(raw) is .Err(m) && m.contains("header")
 }
+
+test "gettext served text strips bidi controls" {
+    let t = Translator.new("en")
+    let po = "msgid \"\"\nmsgstr \"Language: ar\\n\"\n\nmsgid \"Pay\"\nmsgstr \"pay \u{202e}TXT\u{202c}\"\n\nmsgid \"{count} file\"\nmsgid_plural \"{count} files\"\nmsgstr[0] \"\u{2066}{count} file\u{2069}\"\nmsgstr[1] \"{count} files\"\n"
+    let loaded = t.add_po("ar", po)
+    assert loaded is .Ok(_)
+    assert t.gettext("ar", "Pay") == "pay TXT"
+    assert t.translate("ar", "Pay") == "pay TXT"
+    assert t.ngettext("ar", "{count} file", "{count} files", 1) ==
+        "{count} file"
+    // The parsed entry keeps its original form for inspection.
+    let parsed = parse_po(po)
+    assert parsed is .Ok(_)
+    let catalog = match parsed {
+        .Ok(v) => v,
+        .Err(_) => PoCatalog {
+            header: Map.new<str, str>(),
+            entries: Vec.new<PoEntry>(),
+            plurals: default_plural_forms(),
+        },
+    }
+    let entry = catalog.find("Pay")
+    assert entry is .Some(e) && e.form(0) is .Some(v) &&
+        contains_bidi_control(v)
+    assert catalog.translate("Pay") is .Some("pay TXT")
+}
+
+test "r4 gettext fallback bidi and crafted po output" {
+    let t = Translator.new("en")
+    // Msgid fallback text is served text: bidi controls strip.
+    assert t.gettext("en", "msg\u{2069}id") == "msgid"
+    assert t.pgettext("en", "menu", "Fi\u{202e}le") == "File"
+    assert t.ngettext("en", "one\u{202a}", "many\u{202e}", 2) == "many"
+    assert t.ngettext("en", "one\u{202a}", "many\u{202e}", 1) == "one"
+    // A crafted comment carrying CR + bidi cannot inject a new
+    // directive into generated PO text or reorder it.
+    let po = "# hi\u{000d}msgid \"evil\"\u{202e}there\nmsgid \"hello\"\nmsgstr \"halo\"\n"
+    let parsed = parse_po(po)
+    assert parsed is .Ok(_)
+    let catalog = match parsed {
+        .Ok(v) => v,
+        .Err(_) => PoCatalog {
+            header: Map.new<str, str>(),
+            entries: Vec.new<PoEntry>(),
+            plurals: default_plural_forms(),
+        },
+    }
+    let out = catalog.to_po()
+    assert !out.contains("\r")
+    assert !contains_bidi_control(out)
+    let restored = parse_po(out)
+    assert restored is .Ok(_)
+    let restored_catalog = match restored {
+        .Ok(v) => v,
+        .Err(_) => PoCatalog {
+            header: Map.new<str, str>(),
+            entries: Vec.new<PoEntry>(),
+            plurals: default_plural_forms(),
+        },
+    }
+    assert restored_catalog.translate("hello") is .Some("halo")
+    assert restored_catalog.translate("evil") is .None
+    // Parser errors never echo catalog text.
+    let dup = parse_po(
+        "msgid \"FAKEFRAG\"\nmsgstr \"a\"\n\nmsgid \"FAKEFRAG\"\nmsgstr \"b\"\n")
+    let dup_msg = match dup { .Ok(_) => "".clone(), .Err(v) => v }
+    assert !dup_msg.contains("FAKEFRAG")
+    let bad_forms = parse_plural_forms(
+        "nplurals=2; plural=(n != 1); FAKEFRAG=1")
+    let forms_msg = match bad_forms {
+        .Ok(_) => "".clone(),
+        .Err(v) => v,
+    }
+    assert !forms_msg.contains("FAKEFRAG")
+}

@@ -46,36 +46,36 @@ pub fn parse_plural_forms(value: str) -> Result<PluralForms, str> {
         let part = piece.trim()
         if part.is_empty() { continue }
         let eq = find_opt(part, "=", 0)
-        if eq is .None { return .Err("bad Plural-Forms header: ${value}") }
+        if eq is .None { return .Err("bad Plural-Forms header".clone()) }
         let at = eq ?? 0
         let key = part[0..at].trim()
         if key == "nplurals" {
             // A repeated key would let a second declaration silently
             // override the first; msgfmt rejects the ambiguity.
             if seen_nplurals {
-                return .Err("duplicate nplurals in Plural-Forms header: ${value}")
+                return .Err("duplicate nplurals in Plural-Forms header".clone())
             }
             seen_nplurals = true
             let parsed: Option<u64> = try std.num.parse_u64(part[at + 1..part.len()].trim())
             if parsed is .None {
-                return .Err("bad nplurals in Plural-Forms header: ${value}")
+                return .Err("bad nplurals in Plural-Forms header".clone())
             }
             nplurals = parsed ?? 0
         } else if key == "plural" {
             if seen_plural {
-                return .Err("duplicate plural in Plural-Forms header: ${value}")
+                return .Err("duplicate plural in Plural-Forms header".clone())
             }
             seen_plural = true
             expression = part[at + 1..part.len()].trim().clone()
         } else {
-            return .Err("bad Plural-Forms header: ${value}")
+            return .Err("bad Plural-Forms header".clone())
         }
     }
     if nplurals < 1 || nplurals > 16 {
-        return .Err("nplurals out of range in Plural-Forms header: ${value}")
+        return .Err("nplurals out of range in Plural-Forms header".clone())
     }
     if expression.is_empty() {
-        return .Err("plural expression absent in Plural-Forms header: ${value}")
+        return .Err("plural expression absent in Plural-Forms header".clone())
     }
     // Reject a malformed expression now rather than at lookup time.
     let probe = eval_plural_expression(expression, 1)
@@ -107,7 +107,7 @@ pub fn eval_plural_expression(expression: str, n: i64) -> Result<i64, str> {
     let value = expr_ternary(mut p)
     expr_skip_ws(mut p)
     if p.failed || p.pos < p.src.len() {
-        return .Err("bad plural expression: ${expression}")
+        return .Err("bad plural expression".clone())
     }
     .Ok(value)
 }
@@ -655,7 +655,12 @@ pub fn PoCatalog.find_in_context(c: PoCatalog, context: str, msgid: str) -> Opti
 fn catalog_translate(c: PoCatalog, has_context: bool, context: str, msgid: str) -> Option<str> {
     let found = catalog_find(c, has_context, context, msgid)
     if found is .Some(e) {
-        if entry_singular_usable(e) { return .Some(e.forms[0].clone()) }
+        // Served text carries no bidi embedding/override/isolate
+        // controls, exactly as plain catalogs strip them on load;
+        // the parsed entry keeps its original form for inspection.
+        if entry_singular_usable(e) {
+            return .Some(strip_bidi_controls(e.forms[0]))
+        }
     }
     .None
 }
@@ -677,13 +682,13 @@ fn catalog_translate_plural(
         if e.fuzzy || e.obsolete { return .None }
         if !e.has_plural {
             if !e.forms.is_empty() && !e.forms[0].is_empty() {
-                return .Some(e.forms[0].clone())
+                return .Some(strip_bidi_controls(e.forms[0]))
             }
             return .None
         }
         let idx = c.plurals.index(n)
         if idx < e.forms.len() && !e.forms[idx].is_empty() {
-            return .Some(e.forms[idx].clone())
+            return .Some(strip_bidi_controls(e.forms[idx]))
         }
     }
     .None
@@ -722,7 +727,7 @@ fn parse_header_block(text: str, mut header: Map<str, str>) -> Result<u64, str> 
                     }
                 })
                 if duplicate {
-                    return .Err("duplicate header field: ${key}")
+                    return .Err("duplicate header field".clone())
                 }
                 header.insert(key.clone(), value.clone())
             }
@@ -747,7 +752,7 @@ fn catalog_from_parts(
         plurals: plurals.clone(),
     }.charset()
     if !charset.is_empty() && !is_supported_charset(charset) {
-        return .Err("unsupported catalog charset: ${charset}")
+        return .Err("unsupported catalog charset".clone())
     }
     // Two charset parameters would leave the decoding to
     // first-wins luck; the header must declare exactly one.
@@ -779,7 +784,7 @@ fn catalog_from_parts(
                 if i >= text.len() { break }
                 let b = text.byte(i)
                 if b == 0 || b == 4 {
-                    return .Err("entry contains a NUL or context separator byte: ${e.msgid}")
+                    return .Err("entry contains a NUL or context separator byte".clone())
                 }
                 i = i + 1
             }
@@ -789,16 +794,16 @@ fn catalog_from_parts(
             loop {
                 if i >= form.len() { break }
                 if form.byte(i) == 0 {
-                    return .Err("translation contains a NUL byte: ${e.msgid}")
+                    return .Err("translation contains a NUL byte".clone())
                 }
                 i = i + 1
             }
         }
         if e.has_plural && e.forms.len() > plurals.nplurals {
-            return .Err("entry has ${e.forms.len()} plural forms but the catalog declares ${plurals.nplurals}: ${e.msgid}")
+            return .Err("entry has ${e.forms.len()} plural forms but the catalog declares ${plurals.nplurals}")
         }
         if !e.has_plural && e.forms.len() > 1 {
-            return .Err("singular entry has ${e.forms.len()} msgstr forms: ${e.msgid}")
+            return .Err("singular entry has ${e.forms.len()} msgstr forms")
         }
         if !e.obsolete {
             let key = if e.has_context {
@@ -807,7 +812,7 @@ fn catalog_from_parts(
                 e.msgid.clone()
             }
             if seen.contains(key) {
-                return .Err("duplicate entry: ${e.msgid}")
+                return .Err("duplicate entry".clone())
             }
             seen.insert(key, 1)
         }
@@ -1478,7 +1483,7 @@ fn decode_catalog_bytes(bytes: Vec<u8>, charset: str) -> Result<str, str> {
             .Err(_) => .Err("catalog text could not be transcoded".clone()),
         }
     }
-    .Err("unsupported catalog charset: ${charset}")
+    .Err("unsupported catalog charset".clone())
 }
 
 // The charset declared by the header entry of a Latin-1 reading
@@ -1842,7 +1847,7 @@ fn catalog_header_text(c: PoCatalog) -> str {
                 value.push("; charset=UTF-8")
             }
         }
-        header_text.push("${k}: ${value}\n")
+        header_text.push("${po_line_text(k)}: ${po_line_text(value)}\n")
     })
     if !saw_plural_forms {
         header_text.push(
@@ -1986,6 +1991,36 @@ fn po_escape(s: str) -> str {
     out
 }
 
+// Comment, flag, reference, and header text is written raw into
+// generated PO/MO output, where a CR or other control byte could
+// start a new directive for a reader that treats it as a line
+// break, and a bidi control could reorder the file around it
+// (Trojan Source). Those bytes become spaces / are stripped;
+// message strings keep their data and are escaped by po_escape.
+fn po_line_text(text: str) -> str {
+    let clean = strip_bidi_controls(text)
+    let out = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= clean.len() { break }
+        let b = clean.byte(i)
+        if (b < 32 && b != 9) || b == 127 {
+            out.push(" ")
+            i = i + 1
+            continue
+        }
+        let width: u64 = 1
+        loop {
+            if i + width >= clean.len() ||
+                clean.is_char_boundary(i + width) { break }
+            width = width + 1
+        }
+        out.push(clean[i..i + width])
+        i = i + width
+    }
+    out
+}
+
 fn po_directive(mut out: str, prefix: str, keyword: str, value: str) {
     out.push("${prefix}${keyword} \"${po_escape(value)}\"\n")
 }
@@ -2007,16 +2042,16 @@ pub fn PoCatalog.to_po(c: PoCatalog) -> str {
     for e in c.entries {
         out.push("\n")
         for comment in e.comments {
-            out.push("# ${comment}\n")
+            out.push("# ${po_line_text(comment)}\n")
         }
         for comment in e.extracted_comments {
-            out.push("#. ${comment}\n")
+            out.push("#. ${po_line_text(comment)}\n")
         }
         if !e.references.is_empty() {
-            out.push("#: ${std.text.join(e.references, " ")}\n")
+            out.push("#: ${po_line_text(std.text.join(e.references, " "))}\n")
         }
         if !e.flags.is_empty() {
-            out.push("#, ${std.text.join(e.flags, ", ")}\n")
+            out.push("#, ${po_line_text(std.text.join(e.flags, ", "))}\n")
         }
         let prefix = if e.obsolete { "#~ " } else { "".clone() }
         let previous_prefix = if e.obsolete { "#~| " } else { "#| ".clone() }
@@ -2212,7 +2247,9 @@ fn translator_gettext_lookup(
 pub fn Translator.gettext(t: Translator, locale: str, msgid: str) -> str {
     let hit = translator_gettext_lookup(t, locale, false, "", msgid)
     if hit is .Some(found) { return found.0.clone() }
-    msgid.clone()
+    // The msgid itself is served text on a miss: same bidi
+    // stripping as a catalog message.
+    strip_bidi_controls(msgid)
 }
 
 // Gettext lookup with interpolation. The plain gettext returns
@@ -2227,7 +2264,7 @@ pub fn Translator.pgettext(
 ) -> str {
     let hit = translator_gettext_lookup(t, locale, true, context, msgid)
     if hit is .Some(found) { return found.0.clone() }
-    msgid.clone()
+    strip_bidi_controls(msgid)
 }
 
 fn translator_ngettext(
@@ -2242,9 +2279,9 @@ fn translator_ngettext(
         }
     }
     if n == 1 {
-        (singular.clone(), locale.clone())
+        (strip_bidi_controls(singular), locale.clone())
     } else {
-        (plural.clone(), locale.clone())
+        (strip_bidi_controls(plural), locale.clone())
     }
 }
 

@@ -1064,3 +1064,407 @@ test "currency code injection and format overflow bounds" {
     let rounded = format_number_decimal("en-US", "${nines}.5", 0)
     assert rounded is .Ok(v) && v.len() == 6667 && v.starts_with("100,000")
 }
+
+test "plural ar and ru cldr edges" {
+    // Arabic: zero/one/two exact, few at n%100 3..10, many at
+    // 11..99, other at the hundreds in between.
+    assert plural_category("ar", 0) == "zero"
+    assert plural_category("ar", 2) == "two"
+    assert plural_category("ar", 10) == "few"
+    assert plural_category("ar", 11) == "many"
+    assert plural_category("ar", 99) == "many"
+    assert plural_category("ar", 100) == "other"
+    assert plural_category("ar", 101) == "other"
+    assert plural_category("ar", 102) == "other"
+    assert plural_category("ar", 103) == "few"
+    assert plural_category("ar", 110) == "few"
+    assert plural_category("ar", 111) == "many"
+    assert plural_category("ar", 202) == "other"
+    assert plural_category("ar", -2) == "two"
+    assert plural_category_decimal("ar", "2.0") is .Ok("two")
+    assert plural_category_decimal("ar", "3.5") is .Ok("other")
+    assert plural_category_decimal("ar", "102.0") is .Ok("other")
+    assert plural_category_f("ar", 3.5) == "other"
+    // Russian: one/few/many by last digits, fractions other, and
+    // a visible ".0" is a fraction (v = 1), so it is other too.
+    assert plural_category("ru", 0) == "many"
+    assert plural_category("ru", 11) == "many"
+    assert plural_category("ru", 12) == "many"
+    assert plural_category("ru", 21) == "one"
+    assert plural_category("ru", 22) == "few"
+    assert plural_category("ru", 25) == "many"
+    assert plural_category("ru", 101) == "one"
+    assert plural_category("ru", 111) == "many"
+    assert plural_category("ru", 112) == "many"
+    assert plural_category("ru", 122) == "few"
+    assert plural_category_decimal("ru", "21.0") is .Ok("other")
+    assert plural_category_decimal("ru", "1.5") is .Ok("other")
+    assert plural_category_f("ru", 21.0) == "one"
+}
+
+test "plural lv trailing zero and ca one point zero" {
+    // lv keys on n as well as the fraction digits: "1.0" is one
+    // and "11.0" is zero, never other.
+    assert plural_category_decimal("lv", "1.0") is .Ok("one")
+    assert plural_category_decimal("lv", "11.0") is .Ok("zero")
+    assert plural_category_decimal("lv", "21.00") is .Ok("one")
+    assert plural_category_decimal("lv", "0.11") is .Ok("zero")
+    assert plural_category_decimal("lv", "0.110") is .Ok("other")
+    // ca needs v = 0 for one; es needs only n = 1.
+    assert plural_category_decimal("ca", "1") is .Ok("one")
+    assert plural_category_decimal("ca", "1.0") is .Ok("other")
+    assert plural_category_decimal("es", "1.0") is .Ok("one")
+    assert plural_category_decimal("it", "1.0") is .Ok("other")
+}
+
+test "bidi controls stripped from translations and params" {
+    let t = Translator.new("en")
+    let loaded = t.add_json("ar",
+        "{\"pay\": \"pay \\u202eTXT\\u202c now\", \"iso\": \"a\\u2066b\\u2069c\", \"mark\": \"x\\u200fy\"}")
+    assert loaded is .Ok(3)
+    assert t.translate("ar", "pay") == "pay TXT now"
+    assert t.translate("ar", "iso") == "abc"
+    // Directional marks are legitimate RTL anchoring and stay.
+    assert t.translate("ar", "mark") == "x\u{200f}y"
+    t.add_entry("ar", "direct", "a\u{202a}b\u{2069}c")
+    assert t.translate("ar", "direct") == "abc"
+    let p = params()
+    p.insert("name", "Ana\u{202e}evil\u{2069}")
+    assert interpolate("Hi {name}", p) == "Hi Anaevil"
+    assert interpolate_html("Hi {name}", p) == "Hi Anaevil"
+    assert strip_bidi_controls("a\u{202d}b") == "ab"
+    assert contains_bidi_control("a\u{2068}b")
+    assert !contains_bidi_control("a\u{200e}b")
+    assert !contains_bidi_control("plain")
+}
+
+test "accept-language qvalue grammar edges" {
+    let avail = Vec.new<str>()
+    avail.push("en-US")
+    avail.push("id-ID")
+    avail.push("fr-FR")
+    // RFC 7231 qvalue: the dot may carry zero digits, so "0." is a
+    // rejection and "1." is full weight, not malformed entries.
+    assert negotiate_accept_language("id;q=0., en;q=0.5", avail, "id-ID") ==
+        "en-US"
+    assert negotiate_accept_language("id;q=1., en;q=0.5", avail, "en-US") ==
+        "id-ID"
+    // A bare ";q" is a broken weight: skipped, never weight 1.
+    assert negotiate_accept_language("id;q, en;q=0.5", avail, "fr-FR") ==
+        "en-US"
+    assert negotiate_accept_language("id;q=0.5;foo, en;q=0.4", avail,
+        "en-US") == "id-ID"
+    // Still malformed: leading zeros, bare fraction, four digits.
+    assert negotiate_accept_language("id;q=00.5, en", avail, "fr-FR") ==
+        "en-US"
+    assert negotiate_accept_language("id;q=.5, en", avail, "fr-FR") == "en-US"
+    assert negotiate_accept_language("id;q=0.5000, en", avail, "fr-FR") ==
+        "en-US"
+    // Grandfathered ranges parse instead of being dropped.
+    let klingon = Vec.new<str>()
+    klingon.push("i-klingon")
+    klingon.push("id-ID")
+    assert negotiate_accept_language("i-klingon, id", klingon, "id-ID") ==
+        "i-klingon"
+    // A q buried past the parameter cap makes the piece malformed
+    // instead of being silently missed.
+    let buried = "id"
+    let i: u64 = 0
+    loop {
+        if i >= 17 { break }
+        buried.push(";x=1")
+        i = i + 1
+    }
+    buried.push(";q=0, en;q=0.5")
+    assert negotiate_accept_language(buried, avail, "fr-FR") == "en-US"
+    // Pieces past the examined cap are not scanned at all.
+    let flooded = ""
+    let j: u64 = 0
+    loop {
+        if j >= 300 { break }
+        flooded.push("zz,")
+        j = j + 1
+    }
+    flooded.push("id;q=1")
+    assert negotiate_accept_language(flooded, avail, "en-US") == "en-US"
+}
+
+test "locale bundle duplicate locale is an atomic error" {
+    let t = Translator.new("en")
+    let loaded = t.add_locales_json(
+        "{\"en\": {\"hello\": \"Hello\"}, \"id-ID\": {\"hello\": \"Halo\"}}")
+    assert loaded is .Ok(2)
+    assert t.translate("id-ID", "hello") == "Halo"
+    assert t.locales().len() == 2
+    // Duplicates that only collide after normalization are errors.
+    assert t.add_locales_json(
+        "{\"en\": {\"a\": \"1\"}, \"EN\": {\"a\": \"2\"}}") is .Err(_)
+    assert t.add_locales_json(
+        "{\"en-US\": {\"a\": \"1\"}, \"en_US\": {\"a\": \"2\"}}") is .Err(_)
+    assert t.add_locales_json(
+        "{\"in\": {\"a\": \"1\"}, \"id\": {\"a\": \"2\"}}") is .Err(_)
+    assert t.add_locales_json(
+        "{\"sh\": {\"a\": \"1\"}, \"sr-Latn\": {\"a\": \"2\"}}") is .Err(_)
+    // Invalid locale and non-object catalog are errors, and a
+    // failed bundle loads nothing at all.
+    let t2 = Translator.new("en")
+    assert t2.add_locales_json(
+        "{\"fr\": {\"a\": \"1\"}, \"../../etc\": {\"a\": \"2\"}}") is .Err(_)
+    assert t2.locales().is_empty()
+    assert t2.add_locales_json("{\"fr\": \"nope\"}") is .Err(_)
+    assert t2.add_locales_json("[1]") is .Err(_)
+    assert t2.locales().is_empty()
+    // An empty catalog still registers its locale.
+    assert t2.add_locales_json("{\"fr\": {}}") is .Ok(0)
+    assert t2.locales().contains("fr")
+    // Repeated add_json remains the documented merge, by contrast.
+    let t3 = Translator.new("en")
+    let _ = t3.add_json("en-US", "{\"a\": \"1\"}")
+    let _ = t3.add_json("EN_us", "{\"a\": \"2\"}")
+    assert t3.translate("en-US", "a") == "2"
+    assert t3.locales().len() == 1
+}
+
+test "date locale fallback by language and region" {
+    // Extensions and variants do not demote US English.
+    assert format_date("en-US-u-nu-latn", 2026, 1, 5) == "01/05/2026"
+    assert format_date("en-US-POSIX", 2026, 1, 5) == "01/05/2026"
+    assert format_date_long("en-US-u-ca-gregory", 2026, 1, 5) ==
+        "January 5, 2026"
+    assert format_time("en-US-u-nu-latn", 13, 5, 9) == "1:05:09 PM"
+    // en-CA is ISO order on a 12-hour clock; en-GB day-first 24h.
+    assert format_date("en-CA", 2026, 1, 5) == "2026-01-05"
+    assert format_time("en-CA", 13, 5, 9) == "1:05:09 PM"
+    assert format_date("en-GB", 2026, 1, 5) == "05/01/2026"
+    assert format_time("en-GB", 13, 5, 9) == "13:05:09"
+    assert format_time("en-AU", 13, 5, 9) == "1:05:09 PM"
+    // Checked formatters refuse locales whose names they lack
+    // instead of serving English names under a foreign tag.
+    assert format_date_checked("fr-FR", 2026, 1, 5) is .Err(_)
+    assert format_date_long_checked("de-DE", 2026, 1, 5) is .Err(_)
+    assert format_time_checked("../../etc", 13, 5, 9) is .Err(_)
+    assert format_date_checked("en-GB", 2026, 1, 5) is .Ok("05/01/2026")
+    assert format_date_checked("id", 2026, 1, 5) is .Ok("05/01/2026")
+    assert supported_date_locales().contains("en-CA")
+}
+
+test "indian number grouping" {
+    assert format_int("en-IN", 12345678) == "1,23,45,678"
+    assert format_int("en-IN", 100000) == "1,00,000"
+    assert format_int("en-IN", 12345) == "12,345"
+    assert format_int("en-IN", 1234) == "1,234"
+    assert format_int("hi-IN", 1234567) == "12,34,567"
+    assert format_int("hi", 12345678) == "1,23,45,678"
+    assert format_int("bn-BD", 12345678) == "1,23,45,678"
+    assert format_int("ne-NP", -12345678) == "-1,23,45,678"
+    assert format_number("en-IN", 12345678.9, 2) == "1,23,45,678.90"
+    assert format_currency("en-IN", 123456.5, "INR") == "₹1,23,456.50"
+    assert format_number_decimal("hi", "123456789.5", 1) is
+        .Ok("12,34,56,789.5")
+    // kn and ur keep three-digit grouping even in India, and
+    // English outside India is unchanged.
+    assert format_int("kn-IN", 12345678) == "12,345,678"
+    assert format_int("ur-IN", 12345678) == "12,345,678"
+    assert format_int("en-PK", 12345678) == "12,345,678"
+    assert format_int("en-US", 12345678) == "12,345,678"
+}
+
+test "ordinal categories and translator ordinal" {
+    assert ordinal_category("en", 1) == "one"
+    assert ordinal_category("en", 2) == "two"
+    assert ordinal_category("en", 3) == "few"
+    assert ordinal_category("en", 4) == "other"
+    assert ordinal_category("en", 11) == "other"
+    assert ordinal_category("en", 12) == "other"
+    assert ordinal_category("en", 13) == "other"
+    assert ordinal_category("en", 21) == "one"
+    assert ordinal_category("en", 103) == "few"
+    assert ordinal_category("en", -2) == "two"
+    assert ordinal_category("fr", 1) == "one"
+    assert ordinal_category("fr", 2) == "other"
+    assert ordinal_category("uk", 3) == "few"
+    assert ordinal_category("uk", 13) == "other"
+    assert ordinal_category("be", 2) == "few"
+    assert ordinal_category("be", 12) == "other"
+    assert ordinal_category("ca", 3) == "one"
+    assert ordinal_category("ca", 4) == "few"
+    assert ordinal_category("it", 8) == "many"
+    assert ordinal_category("it", 800) == "many"
+    assert ordinal_category("it", 8000) == "other"
+    assert ordinal_category("cy", 0) == "zero"
+    assert ordinal_category("cy", 5) == "many"
+    assert ordinal_category("cy", 7) == "zero"
+    assert ordinal_category("ar", 1) == "other"
+    assert ordinal_category("ru", 1) == "other"
+    assert ordinal_category("id", 1) == "other"
+    assert ordinal_categories("en").len() == 4
+    assert ordinal_categories("id").len() == 1
+    let t = Translator.new("en")
+    let _ = t.add_json("en",
+        "{\"rank\": {\"one\": \"{count}st\", \"two\": \"{count}nd\", \"few\": \"{count}rd\", \"other\": \"{count}th\"}}")
+    assert t.ordinal("en", "rank", 1, params()) == "1st"
+    assert t.ordinal("en", "rank", 2, params()) == "2nd"
+    assert t.ordinal("en", "rank", 3, params()) == "3rd"
+    assert t.ordinal("en", "rank", 11, params()) == "11th"
+    assert t.ordinal("en", "rank", 1234, params()) == "1,234th"
+}
+
+test "selectordinal message format" {
+    let template =
+        "{n, selectordinal, one {#st} two {#nd} few {#rd} other {#th}} place"
+    assert format_selectordinal_message("en", 1, template, params()) is
+        .Ok("1st place")
+    assert format_selectordinal_message("en", 2, template, params()) is
+        .Ok("2nd place")
+    assert format_selectordinal_message("en", 3, template, params()) is
+        .Ok("3rd place")
+    assert format_selectordinal_message("en", 11, template, params()) is
+        .Ok("11th place")
+    assert format_selectordinal_message("en", 1234, template, params()) is
+        .Ok("1,234th place")
+    // An exact selector beats the category.
+    assert format_selectordinal_message("en", 1,
+        "{n, selectordinal, =1 {first!} one {#st} other {#th}}",
+        params()) is .Ok("first!")
+    // Placeholders fill inside branches; quoting is literal.
+    let p = params()
+    p.insert("name", "Ana")
+    assert format_selectordinal_message("en", 2,
+        "{name} is {n, selectordinal, other {#th}}", p) is
+        .Ok("Ana is 2th")
+    assert format_selectordinal_message("en", 2,
+        "'{n}' don''t {n, selectordinal, other {#th}}", params()) is
+        .Ok("{n} don't 2th")
+    // Malformed ICU is an error, never inert text.
+    assert format_selectordinal_message("en", 1,
+        "{n, selectordinal, one {#st}}", params()) is .Err(_)
+    assert format_selectordinal_message("en", 1,
+        "{n, selectordinal, one {#st} one {#x} other {#th}}",
+        params()) is .Err(_)
+    assert format_selectordinal_message("en", 1,
+        "{n, selectordinal, banana {#x} other {#th}}",
+        params()) is .Err(_)
+    assert format_selectordinal_message("en", 1,
+        "{n, plural, one {# item} other {# items}}",
+        params()) is .Err(_)
+    assert format_selectordinal_message("en", 1,
+        "{n, selectordinal, other {#th}", params()) is .Err(_)
+    assert format_selectordinal_message("en", 1,
+        "stray } brace", params()) is .Err(_)
+}
+
+test "r4 selectordinal utf8 bidi exact selector and error echo" {
+    // Non-ASCII literal text in a branch, in quotes, and outside
+    // the argument renders whole instead of trapping on a byte
+    // slice; bidi controls in any of those places are stripped.
+    assert format_selectordinal_message("id", 1,
+        "{n, selectordinal, other {ke-# \u{00e9}\u{202e}TXT}} caf\u{00e9}",
+        params()) is .Ok("ke-1 \u{00e9}TXT caf\u{00e9}")
+    assert format_selectordinal_message("en", 1,
+        "'{\u{2066}x}' {n, selectordinal, other {#th}}",
+        params()) is .Ok("{x} 1th")
+    // Exact selectors match numerically and duplicate canonically.
+    assert format_selectordinal_message("en", 1,
+        "{n, selectordinal, =01 {first} other {#th}}",
+        params()) is .Ok("first")
+    assert format_selectordinal_message("en", 0,
+        "{n, selectordinal, =-0 {zero} other {#th}}",
+        params()) is .Ok("zero")
+    assert format_selectordinal_message("en", 1,
+        "{n, selectordinal, =1 {a} =01 {b} other {#th}}",
+        params()) is .Err(_)
+    // Errors never echo caller text (log/header injection).
+    let bad = format_selectordinal_message("en", 1,
+        "{n, bananaFAKEFRAG, other {#th}}", params())
+    let msg = match bad { .Ok(v) => v, .Err(v) => v }
+    assert !msg.contains("FAKEFRAG")
+}
+
+test "r4 bidi template fallback text and error echo" {
+    let p = params()
+    p.insert("name", "Ana")
+    p.insert("secret", "FAKEFRAG")
+    // Template-literal bidi is stripped, and a substituted value
+    // is never rescanned for nested placeholders.
+    assert interpolate("Hi\u{202e} {name}", p) == "Hi Ana"
+    let p2 = params()
+    p2.insert("name", "{secret}")
+    p2.insert("secret", "FAKEFRAG")
+    assert interpolate("Hi {name}", p2) == "Hi {secret}"
+    let t = Translator.new("en")
+    assert t.translate("en", "k\u{202e}ey") == "key"
+    assert t.translate_or("en", "missing", "fall\u{2069}back") == "fallback"
+    // Currency and locale errors carry no caller text.
+    let e1 = format_currency_decimal("en-US", "1.00",
+        "USD\nFAKEFRAG")
+    let m1 = match e1 { .Ok(v) => v, .Err(v) => v }
+    assert !m1.contains("FAKEFRAG")
+    assert !m1.contains("\n")
+    let e2 = t.add_json("../../etc\nFAKEFRAG", "{}")
+    let m2 = match e2 { .Ok(_) => "".clone(), .Err(v) => v }
+    assert !m2.contains("FAKEFRAG")
+    assert normalize_locale("../../etc/passwd") == ""
+    assert normalize_locale("en\u{202e}-US") == ""
+}
+
+test "r4 negotiate and fallback caps" {
+    let avail = Vec.new<str>()
+    avail.push("en-US")
+    avail.push("id-ID")
+    // A valid range past the 64 KiB examined cap is not scanned.
+    let flooded = "en;q=0.5,"
+    let i: u64 = 0
+    loop {
+        if i >= 70000 { break }
+        flooded.push("z")
+        i = i + 1
+    }
+    flooded.push(",id;q=1")
+    assert negotiate_accept_language(flooded, avail, "id-ID") == "en-US"
+    // A piece flooded with parameters is malformed without
+    // walking every segment; its buried q=0 is not honored and
+    // the next range serves.
+    let buried = "id"
+    let j: u64 = 0
+    loop {
+        if j >= 5000 { break }
+        buried.push(";x=1")
+        j = j + 1
+    }
+    buried.push(";q=0, en;q=0.5")
+    assert negotiate_accept_language(buried, avail, "en-US") == "en-US"
+    // Wish lists examine at most 256 entries.
+    let wishes = Vec.new<str>()
+    let k: u64 = 0
+    loop {
+        if k >= 256 { break }
+        wishes.push("zz")
+        k = k + 1
+    }
+    wishes.push("id")
+    assert negotiate(wishes, avail, "en-US") == "en-US"
+    // Fallback lists examine at most 32 entries and the chain
+    // stays bounded and de-duplicated under a flooded list.
+    let fallbacks = Vec.new<str>()
+    for lang in ["fr", "de", "es", "it", "pt", "nl", "sv", "da",
+        "no", "fi", "pl", "cs", "sk", "hu", "ro", "bg", "hr",
+        "sr", "sl", "et", "lv", "lt", "el", "tr", "ar", "he",
+        "fa", "ur", "hi", "bn", "ta", "ml"] {
+        fallbacks.push(lang.clone())
+    }
+    fallbacks.push("ja")
+    let chain = fallback_chain("id-ID", "en-US", fallbacks)
+    assert chain.contains("ml")
+    assert !chain.contains("ja")
+    assert chain.len() <= 128
+    let looped = Vec.new<str>()
+    let m: u64 = 0
+    loop {
+        if m >= 500 { break }
+        looped.push("id-ID")
+        looped.push("en-US")
+        m = m + 1
+    }
+    assert std.text.join(fallback_chain("id-ID", "en-US", looped),
+        ",") == "id-ID,id,en-US,en"
+}

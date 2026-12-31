@@ -9,9 +9,13 @@ locales). No FFI and no dependencies — one package.
 
 ## Install
 
-Vendor the package and add it as a path dependency in `package.blood`
-(see `examples/package.blood`). No registry release is published yet,
-so there is no installable version tag to pin.
+No release tag exists yet for this package (local development version 0.2.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+
+```blood
+Dep { name: "bloodstack_i18n", source: .Path { path: "../bloodstack-i18n" }, caps: [] }
+```
+
+See `examples/package.blood` for a runnable consumer manifest.
 
 ## Quick start
 
@@ -77,6 +81,7 @@ Ways to load messages:
 | Call | Effect |
 |---|---|
 | `t.add_json(locale, json)` | Parse and merge a JSON catalog; returns the entry count |
+| `t.add_locales_json(json)` | Load a `{"en": {...}, "id": {...}}` bundle atomically; a locale named twice (even as `EN`/`en_US`/alias) is an error |
 | `t.add_catalog(locale, entries)` | Merge a `Map<str, str>` of flat keys |
 | `t.add_entry(locale, key, value)` | Set one message |
 | `parse_catalog(json)` | Parse JSON into flat entries without a translator |
@@ -85,6 +90,18 @@ Ways to load messages:
 Loading the same locale twice merges; later entries win. Locale tags
 are normalized on the way in: `ID_id` and `id-id` both become `id-ID`
 (`normalize_locale`, plus `language_of` and `region_of` helpers).
+A multi-locale bundle loaded with `add_locales_json` is stricter: a
+locale named twice — including spellings that only collide after
+normalization, like `en` against `EN` or the legacy alias `in`
+against `id` — is an error instead of a silent overwrite, and a
+failed bundle loads nothing. Served translation text carries no
+bidi embedding, override, or isolate controls (U+202A–U+202E,
+U+2066–U+2069): they are stripped when a message enters the
+translator, from substituted parameter values, from template and
+branch literals, and from key/msgid fallback text, so a translation
+or a name cannot reorder the surrounding UI. Directional marks
+(U+200E, U+200F, U+061C) stay. `strip_bidi_controls` and
+`contains_bidi_control` expose the same check.
 
 ## Gettext PO and MO catalogs
 
@@ -209,8 +226,11 @@ id-ID, with fallbacks [ms-MY] and default en-US
 
 So a message present only in the `id` catalog serves `id-ID` readers,
 and a message present only in English still reaches them through the
-default. A key found nowhere on the chain comes back unchanged, so it
-stays visible in the UI instead of rendering blank.
+default. A key found nowhere on the chain comes back as itself
+(bidi controls stripped), so it stays visible in the UI instead of
+rendering blank. At most 32 explicit fallbacks are examined and the
+chain is capped at 128 entries, so a flooded or self-referential
+fallback list cannot make every lookup quadratic.
 
 | Call | Result |
 |---|---|
@@ -243,8 +263,17 @@ plain `interpolate` does not escape and is not HTML-safe.
 `placeholders(text)` lists referenced names and
 `placeholders_match(source, translation)` checks a translation
 references exactly the source's set. This is simple placeholder
-interpolation, not ICU MessageFormat: there is no `select`/`plural`
-message syntax, quoting, or typed argument formatting.
+interpolation, not ICU MessageFormat. Templates that arrive in ICU
+spelling use `format_selectordinal_message(locale, count, template,
+params)`, which implements the `selectordinal` subset —
+`{n, selectordinal, one {#st} two {#nd} few {#rd} other {#th}}`,
+exact `=N` selectors, `#` for the locale-formatted count, nested
+branches, and apostrophe quoting — and returns `Result.Err` for
+other ICU argument types (`plural`, `select`, `number`, …), a
+missing `other` branch, or unbalanced braces instead of leaving
+them inert. Exact selectors match numerically (`=01` is `=1`, and
+the pair together is a duplicate), and non-ASCII branch text
+renders whole.
 
 ## Plurals
 
@@ -295,6 +324,14 @@ Negative counts read by absolute value. Languages outside the table
 use the generic one/other rule — a compatibility fallback, not a
 CLDR claim for those languages.
 
+Ordinals ("1st", "2nd", "3rd") follow the CLDR ordinal rules for the
+same languages: `ordinal_category(locale, count)`,
+`ordinal_categories(locale)`, and `t.ordinal(locale, key, count,
+params)` over `<key>.<category>` catalog suffixes, exactly like
+`t.plural`. English splits one/two/few/other by last digits, `fr`
+takes `one` at exactly 1, `uk` takes `few` at 3, 23, … (not 13),
+and `ar`/`ru`/`id` are `other` for every count.
+
 ## Number, percent, and currency formatting
 
 | Call | `en-US` | `id-ID` |
@@ -308,6 +345,13 @@ CLDR claim for those languages.
 (0–10). Other locales with dotted grouping (`de`, `es`, `it`, `pt`,
 `nl`, `da`, `tr`, `vi`) or spaced grouping (`fr`, `ru`, `pl`, `cs`)
 follow the same pattern; anything else uses the `en-US` separators.
+The Indian numbering system groups the last three digits, then
+pairs — `en-IN` and `hi` render 12345678 as `1,23,45,678` and
+100000 as `1,00,000` — for the CLDR languages that carry the
+pattern (`hi`, `bn`, `ta`, `te`, `mr`, `gu`, `ml`, `pa`, `or`,
+`as`, `ne`, `kok`, `sa`, in any region) and for English in India
+only; `kn-IN` and `ur-IN` keep three-digit grouping, matching
+CLDR. Digits themselves stay Latin.
 Formatting runs on decimal digits, never binary float arithmetic, so
 a float formats as the decimal it spells: `2.675` at two places is
 `2.68`, not `2.67`. NaN and infinities spell out as `NaN`, `inf`, and
@@ -361,8 +405,17 @@ more precision than the exponent holds, and amounts outside the
 Month and weekday names come in English and Indonesian
 (`month_name(locale, month, abbreviated)`,
 `weekday_name(locale, weekday, abbreviated)` with 1 = Monday …
-7 = Sunday); other locales use the English names with day-first order.
-Bare `en` dates use ISO order (`2026-01-05`).
+7 = Sunday); other locales use the English names with day-first order
+in the unchecked calls. Date order and clock follow the language
+and region subtags, so `en-US-u-nu-latn` and `en-US-POSIX` are still
+US English; bare `en` and `en-CA` dates use ISO order
+(`2026-01-05`), `en-CA`/`en-AU`/`en-NZ`/`en-IN`/`en-PH` keep a
+12-hour clock, and `en-GB` is day-first on a 24-hour clock. The
+checked variants (`format_date_checked`, `format_date_long_checked`,
+`format_time_checked`) return `Result.Err` for a locale whose names
+they do not have instead of serving English names under a foreign
+tag; `supported_date_locales()` lists representative supported
+tags.
 
 Unix seconds, read as UTC:
 
@@ -413,8 +466,16 @@ Pick the best loaded locale for a wish list or an `Accept-Language`
 header value. An exact tag wins, then the closest related tag (a
 bare-language catalog beats a sibling region, and `zh-Hant` prefers
 a Traditional catalog over a Simplified one), then the default.
-`q` weights are honored, with strict qvalue syntax (`0`, `0.125`,
-`1`, `1.000`); malformed entries are skipped, never read as weight 1.
+`q` weights are honored, with the RFC 7231 qvalue grammar (`0`,
+`0.`, `0.125`, `1`, `1.`, `1.000`); malformed entries — including a
+bare `;q` with no value — are skipped, never read as weight 1. The
+header is scanned piece by piece with caps on examined bytes
+(64 KiB), pieces, and parameters per piece — a piece past the
+parameter cap is malformed without walking its remaining segments —
+so an oversized header is never materialized whole. The wish-list
+form examines at most 256 wishes. Error messages never echo caller
+or catalog text, so an invalid locale, currency code, amount, or
+msgid cannot inject newlines or other content into logs.
 
 A `q=0` range is an explicit rejection, and a locale it covers is
 never selected — not through a broader positive range, not through
@@ -466,12 +527,13 @@ gettext fixtures live in `fixtures/`.
 
 - Catalog charsets beyond UTF-8, US-ASCII, ISO-8859-1, and
   windows-1252 (for example ISO-8859-2 or UTF-16) are rejected.
-- Plural categories cover the languages in the table above; other
-  languages use the generic one/other rule. Date and time names are
-  English and Indonesian only, number grouping is the generic
-  3-digit pattern (no `en-IN` lakh grouping), and currency symbols
-  cover the codes listed above (other codes render as `CODE amount`
-  with their exponent applied).
+- Plural and ordinal categories cover the languages in the table
+  above; other languages use the generic cardinal one/other rule
+  and ordinal `other`. Date and time names are English and
+  Indonesian only, digits stay Latin in every locale (no
+  Devanagari/Bengali/Arabic-Indic digit shaping), and currency
+  symbols cover the codes listed above (other codes render as
+  `CODE amount` with their exponent applied).
 - Time-zone rules cover the zones listed above, with the rules
   currently in force applied from 2008-01-01 UTC through 9999;
   earlier instants are an explicit error rather than a guess at
@@ -486,8 +548,10 @@ gettext fixtures live in `fixtures/`.
   available `zh` catalog in list order. It is a closeness ranking,
   not RFC 4647 lookup.
 - Interpolation is simple `{name}` substitution (plus the `{{ name }}`
-  and `%{name}` spellings); there is no ICU MessageFormat, ordinal
-  plural, collation, or transliteration support.
+  and `%{name}` spellings); ICU MessageFormat support is the
+  `selectordinal` subset in `format_selectordinal_message` only —
+  no `plural`/`select` message syntax, collation, or
+  transliteration.
 - Plural rules are hand-maintained per language in the table above
   with test vectors, not generated from a pinned CLDR data file;
   `vi` follows CLDR 49, the rest are cross-checked against ICU.
@@ -496,7 +560,7 @@ gettext fixtures live in `fixtures/`.
 
 ```bash
 blood check
-blood test --release    # 103 tests, including deterministic PO/MO/plural
+blood test --release    # 117 tests, including deterministic PO/MO/plural
               # parser fuzz and catalog/expression budget caps
               # (fuzz_tests.blood)
 cd examples && blood run     # example program

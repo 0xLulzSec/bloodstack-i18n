@@ -34,6 +34,11 @@ pub fn Translator.set_default(mut t: Translator, locale: str) {
 }
 
 pub fn Translator.add_fallback(mut t: Translator, locale: str) {
+    // At most 32 stored fallbacks: the list is walked (and
+    // de-duplicated) on every lookup, so an unbounded list turns
+    // each translation into quadratic work. Extra fallbacks are
+    // ignored, matching fallback_chain's examined cap.
+    if t.fallbacks.len() >= 32 { return }
     let n = normalize_locale(locale)
     if !n.is_empty() && !t.fallbacks.contains(n) { t.fallbacks.push(n) }
 }
@@ -105,7 +110,7 @@ pub fn Translator.add_catalog(mut t: Translator, locale: str, entries: Map<str, 
 // Returns how many entries the catalog held.
 pub fn Translator.add_json(mut t: Translator, locale: str, json: str) -> Result<u64, str> {
     if normalize_locale(locale).is_empty() {
-        return .Err("invalid locale: ${locale}")
+        return .Err("invalid locale".clone())
     }
     let parsed = parse_catalog(json)
     if parsed is .Err(msg) { return .Err(msg.clone()) }
@@ -113,6 +118,99 @@ pub fn Translator.add_json(mut t: Translator, locale: str, json: str) -> Result<
     let count = entries.len()
     t.add_catalog(locale, entries)
     .Ok(count)
+}
+
+// Load a multi-locale JSON bundle: {"en": {...}, "id-ID": {...}},
+// each top-level key a locale and each value that locale's catalog
+// object. Unlike repeated add_json calls, which merge on purpose,
+// a bundle naming the same locale twice is an error — including
+// spellings that only collide after normalization ("en" against
+// "EN", "en-US" against "en_US", the legacy alias "in" against
+// "id") — because one of the two catalogs would otherwise silently
+// overwrite the other. An invalid locale key or a non-object
+// catalog is an error too, and loading is atomic: on any error
+// nothing from the bundle is merged. Returns the total entry
+// count across every locale in the bundle.
+pub fn Translator.add_locales_json(mut t: Translator, json: str) -> Result<u64, str> {
+    if json.len() > MAX_CATALOG_BYTES {
+        return .Err("JSON catalog exceeds ${MAX_CATALOG_BYTES} byte budget")
+    }
+    let src = json.clone()
+    if src.len() >= 3 && src.byte(0) == 239 && src.byte(1) == 187 &&
+        src.byte(2) == 191 {
+        src = src[3..src.len()].clone()
+    }
+    let p = Parser {
+        src: src,
+        pos: 0,
+        seen: Map.new<str, u64>(),
+        path_bytes: 0,
+    }
+    p_skip_ws(mut p)
+    if p_peek(p) != 123 {
+        return .Err("locale bundle root must be a JSON object".clone())
+    }
+    p.pos = p.pos + 1
+    let seen_locales = Map.new<str, u64>()
+    let pending = Vec.new<(str, Map<str, str>)>()
+    let total: u64 = 0
+    p_skip_ws(mut p)
+    if p_peek(p) == 125 {
+        p.pos = p.pos + 1
+    } else {
+        loop {
+            p_skip_ws(mut p)
+            let key_r = p_string(mut p)
+            if key_r is .Err(msg) { return .Err(msg.clone()) }
+            let raw_locale = match key_r {
+                .Ok(v) => v,
+                .Err(_) => "".clone(),
+            }
+            let loc = normalize_locale(raw_locale)
+            if loc.is_empty() {
+                return .Err("invalid locale in bundle".clone())
+            }
+            if seen_locales.contains(loc) {
+                return .Err(
+                    "duplicate locale in bundle: ${loc}")
+            }
+            seen_locales.insert(loc.clone(), 1)
+            p_skip_ws(mut p)
+            if p_peek(p) != 58 {
+                return .Err("expected ':' at ${p.pos}")
+            }
+            p.pos = p.pos + 1
+            p_skip_ws(mut p)
+            if p_peek(p) != 123 {
+                return .Err(
+                    "catalog for a bundle locale must be a JSON object")
+            }
+            // Flattening paths are claimed per locale; the claimed
+            // byte budget keeps accumulating across the bundle.
+            p.seen = Map.new<str, u64>()
+            let entries = Map.new<str, str>()
+            let r = p_object(mut p, mut entries, "", 1)
+            if r is .Err(msg) { return .Err(msg.clone()) }
+            total = total + entries.len()
+            pending.push((loc, entries))
+            p_skip_ws(mut p)
+            if p_peek(p) == 44 {
+                p.pos = p.pos + 1
+                continue
+            }
+            if p_peek(p) == 125 {
+                p.pos = p.pos + 1
+                break
+            }
+            return .Err("expected ',' or '}' at ${p.pos}")
+        }
+    }
+    p_skip_ws(mut p)
+    if p.pos < p.src.len() {
+        return .Err("trailing content at ${p.pos}")
+    }
+    for item in pending { t.add_catalog(item.0, item.1) }
+    .Ok(total)
 }
 
 pub fn Translator.locales(t: Translator) -> Vec<str> {
@@ -172,11 +270,13 @@ pub fn Translator.lookup(t: Translator, locale: str, key: str) -> Option<str> {
 // Translate, walking the fallback chain. A key found nowhere on the
 // chain comes back unchanged, so it stays visible in the UI.
 pub fn Translator.translate(t: Translator, locale: str, key: str) -> str {
-    t.lookup(locale, key) ?? key.clone()
+    // The key itself is served text when nothing matches, so it
+    // gets the same bidi stripping as a catalog message.
+    t.lookup(locale, key) ?? strip_bidi_controls(key)
 }
 
 pub fn Translator.translate_or(t: Translator, locale: str, key: str, fallback_text: str) -> str {
-    t.lookup(locale, key) ?? fallback_text.clone()
+    t.lookup(locale, key) ?? strip_bidi_controls(fallback_text)
 }
 
 pub fn Translator.translate_with(t: Translator, locale: str, key: str, params: Map<str, str>) -> str {
@@ -200,7 +300,7 @@ pub fn Translator.tr(t: Translator, locale: str, key: str, params: Map<str, str>
 // further down the chain. {count} is filled in automatically
 // unless params already hold it.
 pub fn Translator.plural(t: Translator, locale: str, key: str, count: i64, params: Map<str, str>) -> str {
-    let hit = t.lookup_plural(locale, key, count)
+    let hit = t.lookup_categorized(locale, key, count, false)
     let text = key.clone()
     let source = locale.clone()
     if hit is .Some(found) {
@@ -269,11 +369,35 @@ pub fn Translator.plural_decimal(t: Translator, locale: str, key: str, amount: s
     .Ok(interpolate(text, filled))
 }
 
-fn Translator.lookup_plural(t: Translator, locale: str, key: str, count: i64) -> Option<(str, str)> {
+// Ordinal counterpart of plural: catalog keys carry the ordinal
+// category suffix ("rank.one" = "{count}st", "rank.other" =
+// "{count}th" in English), picked by ordinal_category for the
+// serving catalog's locale, with the same <key>.<category>,
+// <key>.other, bare <key> order and automatic {count}.
+pub fn Translator.ordinal(t: Translator, locale: str, key: str, count: i64, params: Map<str, str>) -> str {
+    let hit = t.lookup_categorized(locale, key, count, true)
+    let text = key.clone()
+    let source = locale.clone()
+    if hit is .Some(found) {
+        text = found.0.clone()
+        source = found.1.clone()
+    }
+    let filled = clone_params(params)
+    if !filled.contains("count") {
+        filled.insert("count", format_int(source, count))
+    }
+    interpolate(text, filled)
+}
+
+fn Translator.lookup_categorized(t: Translator, locale: str, key: str, count: i64, ordinal: bool) -> Option<(str, str)> {
     for loc in t.chain(locale) {
         let entries = t.catalogs.lookup(loc)
         if entries is .Some(map) {
-            let category = plural_category(loc, count)
+            let category = if ordinal {
+                ordinal_category(loc, count)
+            } else {
+                plural_category(loc, count)
+            }
             let exact = map.lookup("${key}.${category}")
             if exact is .Some(v) { return .Some((v.clone(), loc.clone())) }
             if category != "other" {
@@ -321,12 +445,12 @@ pub fn Translator.to_json(t: Translator, locale: str) -> Result<str, str> {
                 } else {
                     e.msgid.clone()
                 }
-                out.insert(key, e.forms[0].clone())
+                out.insert(key, strip_bidi_controls(e.forms[0]))
             }
         }
         return .Ok(catalog_to_json(out))
     }
-    .Err("unknown locale: ${locale}")
+    .Err("unknown locale".clone())
 }
 
 pub fn params() -> Map<str, str> { Map.new<str, str>() }
@@ -503,7 +627,10 @@ fn push_unique(mut out: Vec<str>, value: str) {
 fn expand_into(mut out: Vec<str>, locale: str) {
     let current = normalize_locale(locale)
     loop {
-        if current.is_empty() { break }
+        // Chain output is capped as well as de-duplicated:
+        // contains() is linear, so an uncapped chain is
+        // quadratic to build and linear to walk on every lookup.
+        if current.is_empty() || out.len() >= 128 { break }
         push_unique(mut out, current)
         let parts = current.split("-")
         if parts.len() <= 1 { break }
@@ -523,7 +650,15 @@ fn expand_into(mut out: Vec<str>, locale: str) {
 pub fn fallback_chain(locale: str, default_locale: str, fallbacks: Vec<str>) -> Vec<str> {
     let out = Vec.new<str>()
     expand_into(mut out, locale)
-    for f in fallbacks { expand_into(mut out, f) }
+    // At most 32 fallbacks are examined, however long the caller's
+    // list is; a self-referential or flooded list cannot make the
+    // chain (or every lookup walking it) grow without bound.
+    let examined: u64 = 0
+    for f in fallbacks {
+        if examined >= 32 { break }
+        examined = examined + 1
+        expand_into(mut out, f)
+    }
     expand_into(mut out, default_locale)
     out
 }
@@ -588,7 +723,12 @@ pub fn negotiate(requested: Vec<str>, available: Vec<str>, default_locale: str) 
     let avail = Vec.new<str>()
     for a in available { push_unique(mut avail, normalize_locale(a)) }
     let no_entries = Vec.new<(str, u64)>()
+    // At most 256 wishes are examined, as with the header form:
+    // each wish scans the available list.
+    let examined: u64 = 0
     for wish in requested {
+        if examined >= 256 { break }
+        examined = examined + 1
         // "*" is a wish-list wildcard, not a locale tag, so it is
         // recognized before normalization rejects it.
         let w = if wish.trim() == "*" {
@@ -646,13 +786,15 @@ fn is_rejected(candidate: str, entries: Vec<(str, u64)>) -> bool {
     effective_q_milli(candidate, entries) == 0
 }
 
-// Strict qvalue: "0", "0.5", "0.125", "1", "1.000". Anything else
-// ("2", "-0.5", ".5", "0.1234", "1.001", "abc") is malformed and
-// the whole entry is skipped, never treated as weight 1.
+// Strict qvalue, the RFC 7231 grammar: "0", "0.", "0.5", "0.125",
+// "1", "1.", "1.000" — the dot may carry zero to three digits.
+// Anything else ("2", "-0.5", ".5", "00.5", "0.1234", "1.001",
+// "abc") is malformed and the whole entry is skipped, never
+// treated as weight 1.
 fn parse_q_milli(text: str) -> Option<u64> {
     let t = text.trim()
-    if t == "0" { return .Some(0) }
-    if t == "1" { return .Some(1000) }
+    if t == "0" || t == "0." { return .Some(0) }
+    if t == "1" || t == "1." { return .Some(1000) }
     if t.len() < 3 || t.len() > 5 { return .None }
     let head = t.byte(0)
     if (head != 48 && head != 49) || t.byte(1) != 46 { return .None }
@@ -673,7 +815,7 @@ fn parse_q_milli(text: str) -> Option<u64> {
 
 fn valid_language_tag(tag: str) -> bool {
     if tag == "*" { return true }
-    if tag.is_empty() || tag.len() > 35 { return false }
+    if tag.is_empty() || tag.len() > 64 { return false }
     for part in tag.split("-") {
         if part.is_empty() || part.len() > 8 { return false }
         let i: u64 = 0
@@ -686,7 +828,8 @@ fn valid_language_tag(tag: str) -> bool {
             i = i + 1
         }
     }
-    // The primary subtag is alphabetic (or the single letter "x").
+    // The primary subtag is alphabetic (or a singleton: "x" private
+    // use, "i" grandfathered as in "i-klingon").
     let first = tag.split("-")[0]
     let i: u64 = 0
     loop {
@@ -695,7 +838,7 @@ fn valid_language_tag(tag: str) -> bool {
         if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90)) { return false }
         i = i + 1
     }
-    first.len() >= 2 || first == "x"
+    first.len() >= 2 || first == "x" || first == "i"
 }
 
 // Same, from an Accept-Language header value, honoring q weights.
@@ -707,24 +850,67 @@ fn valid_language_tag(tag: str) -> bool {
 // locale), so callers can answer accordingly instead of serving a
 // language the reader refused. Malformed entries are skipped.
 pub fn negotiate_accept_language(header: str, available: Vec<str>, default_locale: str) -> str {
+    // Only the first 64 KiB of the header are examined; past that
+    // a piece is not scanned at all, so header size alone cannot
+    // force unbounded copying or searching. The cut is floored to
+    // a character boundary.
+    let header = if header.len() > 65536 {
+        header[0..std.text.floor_char_boundary(header, 65536)].clone()
+    } else {
+        header.clone()
+    }
     let entries = Vec.new<(str, u64)>()
-    for piece in header.split(",") {
-        // A header is untrusted input; entries past the cap are
-        // ignored rather than sorted and scanned quadratically.
-        if entries.len() >= 256 { break }
-        let item = piece.trim()
+    // A header is untrusted input. It is scanned piece by piece
+    // rather than split whole, and at most 256 comma pieces and 16
+    // parameters per piece are examined, so a megabyte of commas
+    // or semicolons is never materialized or scanned quadratically.
+    // A piece carrying more parameters is malformed and skipped,
+    // so a q buried past the cap cannot be missed silently.
+    let examined: u64 = 0
+    let pos: u64 = 0
+    loop {
+        if examined >= 256 || pos > header.len() { break }
+        let comma = find_opt(header, ",", pos)
+        let end = match comma {
+            .Some(at) => at,
+            .None => header.len(),
+        }
+        examined = examined + 1
+        let item = header[pos..end].trim()
+        pos = end + 1
         if item.is_empty() { continue }
-        let segs = item.split(";")
-        let raw_tag = segs[0].trim()
+        let semi = find_opt(item, ";", 0)
+        let raw_tag = match semi {
+            .Some(at) => item[0..at].trim(),
+            .None => item.clone(),
+        }
         let tag = if raw_tag == "*" { "*".clone() } else { normalize_locale(raw_tag) }
         if !valid_language_tag(tag) { continue }
         let q: u64 = 1000
         let malformed = false
-        let i: u64 = 1
+        let params: u64 = 0
+        let seg_pos = match semi {
+            .Some(at) => at + 1,
+            .None => item.len() + 1,
+        }
         loop {
-            if i >= segs.len() { break }
-            let seg = segs[i].trim()
-            if !seg.is_empty() {
+            if seg_pos > item.len() { break }
+            let next = find_opt(item, ";", seg_pos)
+            let seg_end = match next {
+                .Some(at) => at,
+                .None => item.len(),
+            }
+            params = params + 1
+            if params > 16 {
+                // Stop scanning this piece: it is already
+                // malformed, and a megabyte of semicolons must
+                // not be walked segment by segment.
+                malformed = true
+                break
+            }
+            let seg = item[seg_pos..seg_end].trim()
+            seg_pos = seg_end + 1
+            if !seg.is_empty() && !malformed {
                 let eq = find_opt(seg, "=", 0)
                 if eq is .Some(at) {
                     let name = ascii_lower(seg[0..at].trim())
@@ -738,9 +924,13 @@ pub fn negotiate_accept_language(header: str, available: Vec<str>, default_local
                             if value < q { q = value }
                         }
                     }
+                } else if ascii_lower(seg) == "q" {
+                    // ";q" with no value is a broken weight, not a
+                    // weightless extension parameter: the entry is
+                    // skipped instead of reading as q=1.
+                    malformed = true
                 }
             }
-            i = i + 1
         }
         if !malformed { entries.push((tag, q)) }
     }
@@ -905,10 +1095,15 @@ fn interpolate_inner(template: str, params: Map<str, str>, escape_html: bool) ->
                     out.push(template[start..i])
                     let value = params.lookup(name)
                     if value is .Some(v) {
+                        // A parameter value is data, never layout:
+                        // bidi embedding/override/isolate controls
+                        // in it cannot reorder the message around
+                        // the placeholder.
+                        let clean = strip_bidi_controls(v)
                         let rendered = if escape_html {
-                            html_escape(v)
+                            html_escape(clean)
                         } else {
-                            v.clone()
+                            clean
                         }
                         if expanded + rendered.len() <= MAX_CATALOG_BYTES {
                             expanded = expanded + rendered.len()
@@ -928,7 +1123,10 @@ fn interpolate_inner(template: str, params: Map<str, str>, escape_html: bool) ->
         i = i + 1
     }
     out.push(template[start..template.len()])
-    out
+    // The template literal is served text too: a bidi control
+    // written into the template itself (not only into a parameter
+    // value) must not reorder the surrounding UI.
+    strip_bidi_controls(out)
 }
 
 // ---------- plural rules ----------
@@ -1186,6 +1384,98 @@ pub fn plural_categories(locale: str) -> Vec<str> {
     names
 }
 
+// CLDR ordinal category ("1st", "2nd", "3rd", "4th") for the
+// languages in the cardinal table, read by absolute value like
+// plural_category. English splits one/two/few/other by last
+// digits; fr, ga, ro, vi, ms, lo and fil take "one" at exactly 1;
+// uk takes "few" at 3, 23, ... (not 13); be at 2, 3, 22, 23, ...
+// (not 12, 13); ca takes one at 1 and 3, two at 2, few at 4; it
+// takes "many" at 8, 11, 80 and 800; cy splits zero/one/two/few/
+// many/other. Every other language in the table — ar and ru
+// included — is "other" for every count, as is any language
+// outside the table (a compatibility fallback, not a CLDR claim).
+pub fn ordinal_category(locale: str, count: i64) -> str {
+    let lang = plural_lang_key(locale)
+    let n = abs_i64(count)
+    let r10 = n % 10
+    let r100 = n % 100
+    if lang == "en" {
+        if r10 == 1 && r100 != 11 { return "one".clone() }
+        if r10 == 2 && r100 != 12 { return "two".clone() }
+        if r10 == 3 && r100 != 13 { return "few".clone() }
+        return "other".clone()
+    }
+    if lang == "cy" {
+        if n == 0 || n == 7 || n == 8 || n == 9 {
+            return "zero".clone()
+        }
+        if n == 1 { return "one".clone() }
+        if n == 2 { return "two".clone() }
+        if n == 3 || n == 4 { return "few".clone() }
+        if n == 5 || n == 6 { return "many".clone() }
+        return "other".clone()
+    }
+    if lang == "ca" {
+        if n == 1 || n == 3 { return "one".clone() }
+        if n == 2 { return "two".clone() }
+        if n == 4 { return "few".clone() }
+        return "other".clone()
+    }
+    if lang == "it" {
+        if n == 8 || n == 11 || n == 80 || n == 800 {
+            return "many".clone()
+        }
+        return "other".clone()
+    }
+    if lang == "uk" {
+        if r10 == 3 && r100 != 13 { return "few".clone() }
+        return "other".clone()
+    }
+    if lang == "be" {
+        if (r10 == 2 || r10 == 3) && r100 != 12 && r100 != 13 {
+            return "few".clone()
+        }
+        return "other".clone()
+    }
+    for one_at_one in ["fr", "ga", "ro", "vi", "ms", "lo", "fil"] {
+        if lang == one_at_one {
+            if n == 1 { return "one".clone() }
+            return "other".clone()
+        }
+    }
+    "other".clone()
+}
+
+// The ordinal categories a locale's rule can produce, in CLDR
+// order, mirroring plural_categories.
+pub fn ordinal_categories(locale: str) -> Vec<str> {
+    let lang = plural_lang_key(locale)
+    let names = Vec.new<str>()
+    if lang == "cy" {
+        for name in ["zero", "one", "two", "few", "many", "other"] {
+            names.push(name.clone())
+        }
+    } else if lang == "en" || lang == "ca" {
+        for name in ["one", "two", "few", "other"] {
+            names.push(name.clone())
+        }
+    } else if lang == "it" {
+        names.push("many".clone())
+        names.push("other".clone())
+    } else if lang == "uk" || lang == "be" {
+        names.push("few".clone())
+        names.push("other".clone())
+    } else {
+        let one_at_one = false
+        for other in ["fr", "ga", "ro", "vi", "ms", "lo", "fil"] {
+            if lang == other { one_at_one = true }
+        }
+        if one_at_one { names.push("one".clone()) }
+        names.push("other".clone())
+    }
+    names
+}
+
 // capped is the CLDR i operand capped at 11 (every rule only
 // distinguishes integer parts up to 10), mod_million carries i's
 // exact last six digits, frac_v is the v operand, frac_f_mod100
@@ -1214,11 +1504,12 @@ fn plural_category_abs(lang: str, capped: u64, mod_million: u64, frac_v: u64, fr
         return "other".clone()
     }
     if lang == "pt-PT" || lang == "es" || lang == "it" || lang == "ca" {
-        // pt-PT and it need i = 1 with v = 0; es and ca need n = 1.
-        let one = if lang == "pt-PT" || lang == "it" {
-            n == 1 && frac_v == 0
-        } else {
+        // pt-PT, it and ca need i = 1 with v = 0, so ca "1.0" is
+        // "other"; es alone needs only n = 1, so es "1.0" is "one".
+        let one = if lang == "es" {
             n == 1 && !f_nonzero
+        } else {
+            n == 1 && frac_v == 0
         }
         if one { return "one".clone() }
         if frac_v == 0 && at_least_million && mod_million == 0 {
@@ -1244,19 +1535,21 @@ fn plural_category_abs(lang: str, capped: u64, mod_million: u64, frac_v: u64, fr
             }
             return "other".clone()
         }
-        if lang == "lv" {
+        if lang == "lv" && f_nonzero {
             if frac_v == 2 && frac_f_mod100 >= 11 && frac_f_mod100 <= 19 {
                 return "zero".clone()
             }
-            if !f_nonzero && r10 == 0 { return "zero".clone() }
             if f10 == 1 && (frac_v != 2 || frac_f_mod100 != 11) {
                 return "one".clone()
             }
             return "other".clone()
         }
         if f_nonzero { return "other".clone() }
+        // lv keys on n itself as well as f, so a trailing ".0"
+        // falls through to the integer rules: lv "1.0" is "one"
+        // and lv "11.0" is "zero", not "other".
         if lang != "be" && lang != "ar" && lang != "ga" &&
-            lang != "cy" && lang != "lt" {
+            lang != "cy" && lang != "lt" && lang != "lv" {
             return "other".clone()
         }
     }
@@ -1344,8 +1637,43 @@ fn separators(locale: str) -> (str, str) {
     (",".clone(), ".".clone())
 }
 
-fn group_digits(digits: str, sep: str) -> str {
+// The Indian numbering system groups the last three digits, then
+// pairs: 12345678 is "1,23,45,678" and 100000 is "1,00,000" (one
+// lakh). CLDR carries the pattern on the language, so hi, bn, ta
+// and the other languages below group this way in any region,
+// while en groups this way only in India (en-IN); kn and ur keep
+// the generic three-digit pattern even in India, matching CLDR.
+fn indian_grouping(locale: str) -> bool {
+    let lang = language_of(locale)
+    if lang == "en" { return region_of(locale) == "IN" }
+    for indian in ["hi", "bn", "ta", "te", "mr", "gu", "ml", "pa",
+        "or", "as", "ne", "kok", "sa"] {
+        if lang == indian { return true }
+    }
+    false
+}
+
+fn group_digits(locale: str, digits: str, sep: str) -> str {
     if digits.len() <= 3 { return digits.clone() }
+    if indian_grouping(locale) {
+        let head_len = digits.len() - 3
+        let first = head_len % 2
+        let out = "".clone()
+        let i: u64 = 0
+        if first > 0 {
+            out.push(digits[0..first])
+            i = first
+        }
+        loop {
+            if i >= head_len { break }
+            if !out.is_empty() { out.push(sep) }
+            out.push(digits[i..i + 2])
+            i = i + 2
+        }
+        out.push(sep)
+        out.push(digits[head_len..digits.len()])
+        return out
+    }
     let first = digits.len() % 3
     let out = "".clone()
     let i: u64 = 0
@@ -1364,7 +1692,7 @@ fn group_digits(digits: str, sep: str) -> str {
 
 pub fn format_int(locale: str, value: i64) -> str {
     let seps = separators(locale)
-    let grouped = group_digits("${abs_i64(value)}", seps.0)
+    let grouped = group_digits(locale, "${abs_i64(value)}", seps.0)
     if value < 0 { "-${grouped}" } else { grouped }
 }
 
@@ -1420,7 +1748,7 @@ fn parse_decimal(text: str) -> Result<Decimal, str> {
         break
     }
     if !seen_digit {
-        return .Err("invalid decimal amount: ${text}")
+        return .Err("invalid decimal amount".clone())
     }
     let exp_part: i64 = 0
     if i < t.len() && (t.byte(i) == 101 || t.byte(i) == 69) {
@@ -1431,7 +1759,7 @@ fn parse_decimal(text: str) -> Result<Decimal, str> {
             i = i + 1
         }
         if i >= t.len() {
-            return .Err("invalid decimal amount: ${text}")
+            return .Err("invalid decimal amount".clone())
         }
         let exp_digits: u64 = 0
         loop {
@@ -1440,18 +1768,18 @@ fn parse_decimal(text: str) -> Result<Decimal, str> {
             if b < 48 || b > 57 { break }
             exp_part = exp_part * 10 + (b - 48).to_i64()
             if exp_part > 10000 {
-                return .Err("decimal exponent is too large: ${text}")
+                return .Err("decimal exponent is too large".clone())
             }
             exp_digits = exp_digits + 1
             i = i + 1
         }
         if exp_digits == 0 {
-            return .Err("invalid decimal amount: ${text}")
+            return .Err("invalid decimal amount".clone())
         }
         if exp_negative { exp_part = 0 - exp_part }
     }
     if i != t.len() {
-        return .Err("invalid decimal amount: ${text}")
+        return .Err("invalid decimal amount".clone())
     }
     // Strip leading zeros; an all-zero amount is unsigned zero.
     let first: u64 = 0
@@ -1551,7 +1879,7 @@ fn render_scaled(locale: str, scaled: str, places: u64, negative: bool) -> str {
         digits = "0${digits}"
     }
     let split = digits.len() - places
-    let whole = group_digits(digits[0..split].clone(), seps.0)
+    let whole = group_digits(locale, digits[0..split].clone(), seps.0)
     let out = whole
     if places > 0 {
         out.push(seps.1)
@@ -1698,7 +2026,7 @@ fn money_body(code: str, number: str, negative: bool) -> str {
 pub fn format_currency_decimal(locale: str, amount: str, code: str) -> Result<str, str> {
     let upper = ascii_upper(code.trim())
     if !valid_currency_code(upper) {
-        return .Err("invalid currency code: ${code}")
+        return .Err("invalid currency code".clone())
     }
     let parsed = parse_decimal(amount)
     if parsed is .Err(msg) { return .Err(msg.clone()) }
@@ -1738,7 +2066,7 @@ pub fn format_money_minor(locale: str, minor: i64, code: str) -> str {
 pub fn parse_money_minor(amount: str, code: str) -> Result<i64, str> {
     let upper = ascii_upper(code.trim())
     if !valid_currency_code(upper) {
-        return .Err("invalid currency code: ${code}")
+        return .Err("invalid currency code".clone())
     }
     let parsed = parse_decimal(amount)
     if parsed is .Err(msg) { return .Err(msg.clone()) }
@@ -1755,28 +2083,28 @@ pub fn parse_money_minor(amount: str, code: str) -> Result<i64, str> {
             if i >= shift { break }
             scaled.push("0")
             if scaled.len() > 19 {
-                return .Err("amount is outside the i64 minor-unit range: ${amount}")
+                return .Err("amount is outside the i64 minor-unit range".clone())
             }
             i = i + 1
         }
     } else {
         let drop = (0 - shift).to_u64()
         if drop >= scaled.len() {
-            return .Err("amount has more precision than ${upper} minor units hold: ${amount}")
+            return .Err("amount has more precision than ${upper} minor units hold")
         }
         let keep_len = scaled.len() - drop
         let i = keep_len
         loop {
             if i >= scaled.len() { break }
             if scaled.byte(i) != 48 {
-                return .Err("amount has more precision than ${upper} minor units hold: ${amount}")
+                return .Err("amount has more precision than ${upper} minor units hold")
             }
             i = i + 1
         }
         scaled = scaled[0..keep_len].clone()
     }
     if scaled.len() > 19 {
-        return .Err("amount is outside the i64 minor-unit range: ${amount}")
+        return .Err("amount is outside the i64 minor-unit range".clone())
     }
     let magnitude: u64 = 0
     let i: u64 = 0
@@ -1787,7 +2115,7 @@ pub fn parse_money_minor(amount: str, code: str) -> Result<i64, str> {
     }
     if dec.negative {
         if magnitude > 9223372036854775808 {
-            return .Err("amount is outside the i64 minor-unit range: ${amount}")
+            return .Err("amount is outside the i64 minor-unit range".clone())
         }
         if magnitude == 9223372036854775808 {
             return .Ok(-9223372036854775807 - 1)
@@ -1795,7 +2123,7 @@ pub fn parse_money_minor(amount: str, code: str) -> Result<i64, str> {
         return .Ok(0 - magnitude.to_i64())
     }
     if magnitude > 9223372036854775807 {
-        return .Err("amount is outside the i64 minor-unit range: ${amount}")
+        return .Err("amount is outside the i64 minor-unit range".clone())
     }
     .Ok(magnitude.to_i64())
 }
@@ -1874,56 +2202,73 @@ fn pad_year(year: i64) -> str {
     "${year}"
 }
 
-// en-US -> "01/05/2026"; id-ID -> "05/01/2026"; bare en -> ISO order.
+// Date order and clock follow the language and region subtags,
+// never the whole tag string: "en-US-u-nu-latn" and "en-US-POSIX"
+// are still US English, and an extension must not demote them to
+// the generic day-first, 24-hour fallback.
+fn is_us_english(locale: str) -> bool {
+    language_of(locale) == "en" && region_of(locale) == "US"
+}
+
+fn twelve_hour_english(locale: str) -> bool {
+    if language_of(locale) != "en" { return false }
+    for code in ["US", "CA", "AU", "NZ", "IN", "PH"] {
+        if region_of(locale) == code { return true }
+    }
+    false
+}
+
+// en-US -> "01/05/2026"; id-ID and en-GB -> "05/01/2026"; bare en
+// and en-CA -> ISO order "2026-01-05".
 pub fn format_date(locale: str, year: i64, month: u64, day: u64) -> str {
-    let n = normalize_locale(locale)
-    if n == "en-US" { return "${pad2(month)}/${pad2(day)}/${pad_year(year)}" }
-    if language_of(n) == "id" { return "${pad2(day)}/${pad2(month)}/${pad_year(year)}" }
-    if region_of(n).is_empty() && language_of(n) == "en" {
+    if is_us_english(locale) {
+        return "${pad2(month)}/${pad2(day)}/${pad_year(year)}"
+    }
+    if language_of(locale) == "en" &&
+        (region_of(locale).is_empty() || region_of(locale) == "CA") {
         return "${pad_year(year)}-${pad2(month)}-${pad2(day)}"
     }
     "${pad2(day)}/${pad2(month)}/${pad_year(year)}"
 }
 
-// en-US -> "January 5, 2026"; id-ID -> "5 Januari 2026".
+// en-US -> "January 5, 2026"; id-ID and en-GB -> "5 Januari 2026"
+// with each language's own month name.
 pub fn format_date_long(locale: str, year: i64, month: u64, day: u64) -> str {
     let name = month_name(locale, month, false)
-    if language_of(locale) == "id" { return "${day} ${name} ${year}" }
-    if normalize_locale(locale) == "en-US" { return "${name} ${day}, ${year}" }
+    if is_us_english(locale) { return "${name} ${day}, ${year}" }
     "${day} ${name} ${year}"
 }
 
 pub fn format_date_short(locale: str, year: i64, month: u64, day: u64) -> str {
     let name = month_name(locale, month, true)
-    if language_of(locale) == "id" { return "${day} ${name} ${year}" }
-    if normalize_locale(locale) == "en-US" { return "${name} ${day}, ${year}" }
+    if is_us_english(locale) { return "${name} ${day}, ${year}" }
     "${day} ${name} ${year}"
 }
 
-// en-US -> "1:05:09 PM"; id-ID -> "13.05.09"; elsewhere "13:05:09".
+// en-US -> "1:05:09 PM"; id-ID -> "13.05.09"; en-GB "13:05:09".
+// The English regions CLDR puts on a 12-hour clock (US, CA, AU,
+// NZ, IN, PH) get AM/PM; other English regions stay 24-hour.
 pub fn format_time(locale: str, hour: u64, minute: u64, second: u64) -> str {
-    let n = normalize_locale(locale)
-    if n == "en-US" {
+    if twelve_hour_english(locale) {
         let suffix = if hour < 12 { "AM" } else { "PM" }
         let h12 = hour % 12
         let shown = if h12 == 0 { 12 } else { h12 }
         return "${shown}:${pad2(minute)}:${pad2(second)} ${suffix}"
     }
-    if language_of(n) == "id" {
+    if language_of(locale) == "id" {
         return "${pad2(hour)}.${pad2(minute)}.${pad2(second)}"
     }
     "${pad2(hour)}:${pad2(minute)}:${pad2(second)}"
 }
 
 pub fn format_time_short(locale: str, hour: u64, minute: u64) -> str {
-    let n = normalize_locale(locale)
-    if n == "en-US" {
+    if twelve_hour_english(locale) {
         let suffix = if hour < 12 { "AM" } else { "PM" }
         let h12 = hour % 12
         let shown = if h12 == 0 { 12 } else { h12 }
         return "${shown}:${pad2(minute)} ${suffix}"
     }
-    if language_of(n) == "id" { return "${pad2(hour)}.${pad2(minute)}" }
+    if language_of(locale) == "id" { return "${pad2(hour)}.${pad2(minute)}" }
     "${pad2(hour)}:${pad2(minute)}"
 }
 
@@ -2183,10 +2528,10 @@ fn spec_is_dst(spec: ZoneSpec, seconds: i64) -> bool {
 fn check_zone_instant(zone: str, seconds: i64) -> Result<ZoneSpec, str> {
     let spec = zone_spec(zone.trim())
     if spec is .None {
-        return .Err("unknown time zone: ${zone}")
+        return .Err("unknown time zone".clone())
     }
     if seconds < 1199145600 || seconds > 253402300799 {
-        return .Err("instant is outside the supported range for ${zone}: 2008-01-01 through 9999-12-31 UTC")
+        return .Err("instant is outside the supported range for the zone: 2008-01-01 through 9999-12-31 UTC".clone())
     }
     .Ok(match spec {
         .Some(v) => v,
@@ -2284,7 +2629,7 @@ pub fn unix_from_zoned_fold(zone: str, year: i64, month: u64, day: u64, hour: u6
 fn unix_from_zoned_inner(zone: str, year: i64, month: u64, day: u64, hour: u64, minute: u64, second: u64, allow_fold: bool, second_occurrence: bool) -> Result<i64, str> {
     let spec_opt = zone_spec(zone.trim())
     if spec_opt is .None {
-        return .Err("unknown time zone: ${zone}")
+        return .Err("unknown time zone".clone())
     }
     let spec = match spec_opt {
         .Some(v) => v,
@@ -2293,7 +2638,7 @@ fn unix_from_zoned_inner(zone: str, year: i64, month: u64, day: u64, hour: u64, 
     if year < 2008 || year > 9999 || month < 1 || month > 12 ||
         day < 1 || day > days_in_month(year, month) ||
         hour > 23 || minute > 59 || second > 59 {
-        return .Err("invalid wall-clock time for ${zone}: ${year}-${month}-${day} ${hour}:${minute}:${second}")
+        return .Err("invalid wall-clock time for the zone: ${year}-${month}-${day} ${hour}:${minute}:${second}")
     }
     let naive = days_from_civil(year, month, day) * 86400 +
         hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
@@ -2308,7 +2653,7 @@ fn unix_from_zoned_inner(zone: str, year: i64, month: u64, day: u64, hour: u64, 
     let chosen: i64 = 0
     if std_real && dst_real {
         if !allow_fold {
-            return .Err("wall-clock time occurs twice in ${zone}: ${year}-${month}-${day} ${hour}:${minute}:${second}")
+            return .Err("wall-clock time occurs twice in the zone: ${year}-${month}-${day} ${hour}:${minute}:${second}")
         }
         chosen = if second_occurrence { std_candidate } else { dst_candidate }
     } else if dst_real {
@@ -2316,10 +2661,10 @@ fn unix_from_zoned_inner(zone: str, year: i64, month: u64, day: u64, hour: u64, 
     } else if std_real {
         chosen = std_candidate
     } else {
-        return .Err("wall-clock time does not occur in ${zone}: ${year}-${month}-${day} ${hour}:${minute}:${second}")
+        return .Err("wall-clock time does not occur in the zone: ${year}-${month}-${day} ${hour}:${minute}:${second}")
     }
     if chosen < 1199145600 || chosen > 253402300799 {
-        return .Err("instant is outside the supported range for ${zone}: 2008-01-01 through 9999-12-31 UTC")
+        return .Err("instant is outside the supported range for the zone: 2008-01-01 through 9999-12-31 UTC".clone())
     }
     .Ok(chosen)
 }
@@ -2531,7 +2876,7 @@ fn p_literal(mut p: Parser) -> Result<u64, str> {
 fn p_claim_path(mut p: Parser, prefix: str) -> Result<u64, str> {
     if prefix.is_empty() { return .Ok(0) }
     if p.seen.contains(prefix) {
-        return .Err("duplicate or colliding catalog key: ${prefix}")
+        return .Err("duplicate or colliding catalog key".clone())
     }
     // The entry budget counts string leaves only, so claimed
     // paths need their own caps: an array of millions of skipped
@@ -2740,15 +3085,28 @@ pub fn catalog_to_json(entries: Map<str, str>) -> str {
 
 // ---------- checked formatting and validation helpers ----------
 
-// Locales with real month/weekday names; other locales fall back
-// to English names with day-first order in the format_* calls.
+// Representative locales with real month/weekday names: English
+// in any region and Indonesian in any region. Other locales fall
+// back to English names with day-first order in the unchecked
+// format_* calls, and are an error in the checked ones below.
 pub fn supported_date_locales() -> Vec<str> {
     let out = Vec.new<str>()
     out.push("en".clone())
     out.push("en-US".clone())
+    out.push("en-GB".clone())
+    out.push("en-CA".clone())
     out.push("id".clone())
     out.push("id-ID".clone())
     out
+}
+
+// The checked formatters refuse a locale whose names they do not
+// have, instead of silently serving English month names under a
+// French or invalid tag.
+fn check_date_locale(locale: str) -> Result<u64, str> {
+    let lang = language_of(locale)
+    if lang == "en" || lang == "id" { return .Ok(0) }
+    .Err("unsupported date locale".clone())
 }
 
 fn valid_date(year: i64, month: u64, day: u64) -> bool {
@@ -2759,6 +3117,8 @@ fn valid_date(year: i64, month: u64, day: u64) -> bool {
 // format_date with calendar validation: 2026-02-30 and month 13
 // are errors, never silently normalized or blank-named.
 pub fn format_date_checked(locale: str, year: i64, month: u64, day: u64) -> Result<str, str> {
+    let supported = check_date_locale(locale)
+    if supported is .Err(msg) { return .Err(msg.clone()) }
     if !valid_date(year, month, day) {
         return .Err("invalid date: ${year}-${month}-${day}")
     }
@@ -2766,6 +3126,8 @@ pub fn format_date_checked(locale: str, year: i64, month: u64, day: u64) -> Resu
 }
 
 pub fn format_date_long_checked(locale: str, year: i64, month: u64, day: u64) -> Result<str, str> {
+    let supported = check_date_locale(locale)
+    if supported is .Err(msg) { return .Err(msg.clone()) }
     if !valid_date(year, month, day) {
         return .Err("invalid date: ${year}-${month}-${day}")
     }
@@ -2775,6 +3137,8 @@ pub fn format_date_long_checked(locale: str, year: i64, month: u64, day: u64) ->
 // format_time with range validation: hour 24/25 and minute or
 // second 60 are errors (leap seconds are not accepted here).
 pub fn format_time_checked(locale: str, hour: u64, minute: u64, second: u64) -> Result<str, str> {
+    let supported = check_date_locale(locale)
+    if supported is .Err(msg) { return .Err(msg.clone()) }
     if hour > 23 || minute > 59 || second > 59 {
         return .Err("invalid time: ${hour}:${minute}:${second}")
     }
@@ -2878,4 +3242,340 @@ pub fn format_number_checked(locale: str, value: f64, decimals: u64) -> Result<s
         return .Err("non-finite value has no decimal formatting".clone())
     }
     .Ok(format_number(locale, value, decimals))
+}
+
+// ---------- selectordinal message format ----------
+//
+// The ICU MessageFormat selectordinal subset, for templates that
+// arrive in ICU spelling instead of catalog suffixes:
+//
+//   {n, selectordinal, one {#st} two {#nd} few {#rd} other {#th}}
+//
+// The branch is picked by ordinal_category for `locale`, an exact
+// "=N" selector beats the category, "#" inside a branch renders
+// the count formatted for the locale, and {name} placeholders fill
+// from params (bidi controls stripped, as in interpolate; a
+// placeholder with no param stays as written). Branches may nest
+// further selectordinal arguments, capped at depth 8. ICU
+// apostrophe quoting applies: '' is a literal apostrophe and
+// '{...}' is literal text. Anything else ICU-shaped — plural,
+// select, number, date arguments, a missing other branch, a
+// duplicate or unknown selector, unbalanced braces — is an
+// explicit Err, never silently inert text. Plain interpolate
+// keeps treating ICU syntax as literal text, unchanged.
+pub fn format_selectordinal_message(
+    locale: str, count: i64, template: str, params: Map<str, str>,
+) -> Result<str, str> {
+    if template.len() > MAX_CATALOG_BYTES {
+        return .Err("message template exceeds ${MAX_CATALOG_BYTES} byte budget")
+    }
+    let rendered = mf_render(template, locale, count, params, 0, false)
+    if rendered is .Err(msg) { return .Err(msg.clone()) }
+    // Branch literals, quoted literals, and parameter values are
+    // all served text: no bidi embedding/override/isolate control
+    // from any of them reaches the caller.
+    .Ok(strip_bidi_controls(match rendered {
+        .Ok(v) => v,
+        .Err(_) => "".clone(),
+    }))
+}
+
+// Byte width of the UTF-8 character starting at `i` (1 for ASCII).
+// Slicing one byte of a multi-byte character traps, so literal
+// text is copied a whole character at a time.
+fn mf_char_width(text: str, i: u64) -> u64 {
+    let width: u64 = 1
+    loop {
+        if i + width >= text.len() || text.is_char_boundary(i + width) {
+            break
+        }
+        width = width + 1
+    }
+    width
+}
+
+fn mf_skip_ws(text: str, from: u64) -> u64 {
+    let i = from
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b != 32 && b != 9 && b != 10 && b != 13 { break }
+        i = i + 1
+    }
+    i
+}
+
+// Index of the "}" matching the "{" at `open`, honoring nesting
+// and apostrophe-quoted literals; None when unbalanced.
+fn mf_matching_brace(text: str, open: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let i = open
+    loop {
+        if i >= text.len() { return .None }
+        let b = text.byte(i)
+        if b == 39 {
+            if i + 1 < text.len() && text.byte(i + 1) == 39 {
+                i = i + 2
+                continue
+            }
+            if i + 1 < text.len() &&
+                (text.byte(i + 1) == 123 || text.byte(i + 1) == 125 ||
+                    text.byte(i + 1) == 35 || text.byte(i + 1) == 124) {
+                i = i + 2
+                loop {
+                    if i >= text.len() { break }
+                    if text.byte(i) == 39 {
+                        if i + 1 < text.len() && text.byte(i + 1) == 39 {
+                            i = i + 2
+                            continue
+                        }
+                        i = i + 1
+                        break
+                    }
+                    i = i + 1
+                }
+                continue
+            }
+            i = i + 1
+            continue
+        }
+        if b == 123 { depth = depth + 1 }
+        if b == 125 {
+            depth = depth - 1
+            if depth == 0 { return .Some(i) }
+        }
+        i = i + 1
+    }
+}
+
+fn mf_render(
+    text: str, locale: str, count: i64, params: Map<str, str>,
+    depth: u64, in_branch: bool,
+) -> Result<str, str> {
+    if depth > 8 {
+        return .Err("selectordinal nesting exceeds 8 levels".clone())
+    }
+    let out = "".clone()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b == 39 {
+            if i + 1 < text.len() && text.byte(i + 1) == 39 {
+                out.push("'")
+                i = i + 2
+                continue
+            }
+            if i + 1 < text.len() &&
+                (text.byte(i + 1) == 123 || text.byte(i + 1) == 125 ||
+                    text.byte(i + 1) == 35 || text.byte(i + 1) == 124) {
+                i = i + 1
+                loop {
+                    if i >= text.len() { break }
+                    if text.byte(i) == 39 {
+                        if i + 1 < text.len() && text.byte(i + 1) == 39 {
+                            out.push("'")
+                            i = i + 2
+                            continue
+                        }
+                        i = i + 1
+                        break
+                    }
+                    let width = mf_char_width(text, i)
+                    out.push(text[i..i + width])
+                    i = i + width
+                }
+                continue
+            }
+            out.push("'")
+            i = i + 1
+            continue
+        }
+        if b == 35 && in_branch {
+            out.push(format_int(locale, count))
+            i = i + 1
+            continue
+        }
+        if b == 125 {
+            return .Err("unmatched '}' in message template at ${i}")
+        }
+        if b != 123 {
+            let width = mf_char_width(text, i)
+            out.push(text[i..i + width])
+            i = i + width
+            continue
+        }
+        // An argument: {name}, {name, selectordinal, ...}.
+        let close = mf_matching_brace(text, i)
+        if close is .None {
+            return .Err("unbalanced '{' in message template at ${i}")
+        }
+        let close_at = close ?? 0
+        let inner = text[i + 1..close_at].clone()
+        let comma = find_opt(inner, ",", 0)
+        if comma is .None {
+            let name = inner.trim()
+            if name.len() > 128 || !valid_name(name) {
+                return .Err("invalid placeholder in message template".clone())
+            }
+            let value = params.lookup(name)
+            if value is .Some(v) {
+                out.push(strip_bidi_controls(v))
+            } else {
+                out.push(text[i..close_at + 1])
+            }
+            i = close_at + 1
+            continue
+        }
+        let first_comma = comma ?? 0
+        let name = inner[0..first_comma].trim()
+        if name.len() > 128 || !valid_name(name) {
+            return .Err("invalid argument name in message template".clone())
+        }
+        let rest = inner[first_comma + 1..inner.len()].clone()
+        let second_comma = find_opt(rest, ",", 0)
+        if second_comma is .None {
+            return .Err("malformed message argument".clone())
+        }
+        let second_at = second_comma ?? 0
+        let kind = rest[0..second_at].trim()
+        if kind != "selectordinal" {
+            return .Err("unsupported message format type".clone())
+        }
+        let branches_text = rest[second_at + 1..rest.len()].clone()
+        let rendered = mf_select_branch(
+            branches_text, locale, count, params, depth)
+        if rendered is .Err(msg) { return .Err(msg.clone()) }
+        out.push(match rendered {
+            .Ok(v) => v,
+            .Err(_) => "".clone(),
+        })
+        i = close_at + 1
+    }
+    .Ok(out)
+}
+
+fn mf_select_branch(
+    text: str, locale: str, count: i64, params: Map<str, str>,
+    depth: u64,
+) -> Result<str, str> {
+    let selectors = Vec.new<str>()
+    let bodies = Vec.new<str>()
+    let i = mf_skip_ws(text, 0)
+    loop {
+        if i >= text.len() { break }
+        if selectors.len() >= 16 {
+            return .Err("selectordinal has more than 16 branches".clone())
+        }
+        let start = i
+        if text.byte(i) == 61 {
+            i = i + 1
+            if i < text.len() && text.byte(i) == 45 { i = i + 1 }
+            let digits: u64 = 0
+            loop {
+                if i >= text.len() { break }
+                let b = text.byte(i)
+                if b < 48 || b > 57 { break }
+                digits = digits + 1
+                i = i + 1
+            }
+            if digits == 0 || digits > 19 {
+                return .Err(
+                    "invalid exact selector in selectordinal at ${start}")
+            }
+        } else {
+            loop {
+                if i >= text.len() { break }
+                let b = text.byte(i)
+                if b < 97 || b > 122 { break }
+                i = i + 1
+            }
+            if i == start {
+                return .Err("invalid selector in selectordinal at ${start}")
+            }
+        }
+        let selector = text[start..i].clone()
+        if selector.byte(0) == 61 {
+            // Canonicalize "=001" / "=-0" to "=1" / "=0" so an exact
+            // selector matches its count numerically and "=1"
+            // against "=01" is the duplicate it is.
+            let digits_at = if selector.len() > 1 &&
+                selector.byte(1) == 45 { 2 } else { 1 }
+            let first_sig: u64 = digits_at
+            loop {
+                if first_sig + 1 >= selector.len() { break }
+                if selector.byte(first_sig) != 48 { break }
+                first_sig = first_sig + 1
+            }
+            let magnitude = selector[first_sig..selector.len()].clone()
+            selector = if magnitude == "0" {
+                "=0".clone()
+            } else if digits_at == 2 {
+                "=-${magnitude}"
+            } else {
+                "=${magnitude}"
+            }
+        }
+        if selector.byte(0) != 61 &&
+            selector != "zero" && selector != "one" &&
+            selector != "two" && selector != "few" &&
+            selector != "many" && selector != "other" {
+            return .Err("unknown selectordinal selector".clone())
+        }
+        if selectors.contains(selector) {
+            return .Err("duplicate selectordinal selector".clone())
+        }
+        i = mf_skip_ws(text, i)
+        if i >= text.len() || text.byte(i) != 123 {
+            return .Err("expected '{' after selectordinal selector".clone())
+        }
+        let close = mf_matching_brace(text, i)
+        if close is .None {
+            return .Err("unbalanced '{' in selectordinal branch".clone())
+        }
+        let close_at = close ?? 0
+        selectors.push(selector)
+        bodies.push(text[i + 1..close_at].clone())
+        i = mf_skip_ws(text, close_at + 1)
+    }
+    if !selectors.contains("other") {
+        return .Err("selectordinal requires an other branch".clone())
+    }
+    let category = ordinal_category(locale, count)
+    let chosen = "".clone()
+    let found = false
+    let j: u64 = 0
+    loop {
+        if j >= selectors.len() { break }
+        if selectors[j] == "=${count}" {
+            chosen = bodies[j].clone()
+            found = true
+            break
+        }
+        j = j + 1
+    }
+    if !found {
+        let k: u64 = 0
+        loop {
+            if k >= selectors.len() { break }
+            if selectors[k] == category {
+                chosen = bodies[k].clone()
+                found = true
+                break
+            }
+            k = k + 1
+        }
+    }
+    if !found {
+        let k: u64 = 0
+        loop {
+            if k >= selectors.len() { break }
+            if selectors[k] == "other" {
+                chosen = bodies[k].clone()
+                break
+            }
+            k = k + 1
+        }
+    }
+    mf_render(chosen, locale, count, params, depth + 1, true)
 }
