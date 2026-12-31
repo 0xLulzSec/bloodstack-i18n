@@ -2,9 +2,7 @@
 Package {
     name: "bloodstack_i18n"
     version: "0.2.0"
-    toolchain: "0.0.28"
-    entry: "bloodstack_i18n.main"
-    caps: [.Stdio]
+    caps: []
     test_caps: [.Fs]
     deps: []
 }
