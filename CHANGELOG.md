@@ -5,6 +5,13 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-01
+
+### Added
+
+- NOTICE file with copyright and license attribution, added after the v0.3.0 tag; patch release so the tagged tree carries it.
+
+
 ## [0.3.0] - 2027-01-01
 
 - **BREAKING:** `format_unix_datetime_zone` now always appends
