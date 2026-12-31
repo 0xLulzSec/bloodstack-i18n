@@ -10,7 +10,7 @@ negotiated locale.
 Run it from the package root:
 
 ```bash
-blood run
+cd examples && blood run
 ```
 
 Expected output:

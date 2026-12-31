@@ -11,6 +11,13 @@ namespace bloodstack_i18n
 // actual input length before any table is read.
 pub const MAX_CATALOG_BYTES: u64 = 16777216
 pub const MAX_PLURAL_EXPRESSION_BYTES: u64 = 1024
+// Entry-count budget for one catalog, and the aggregate MO string
+// budget: an MO file whose tables point many entries at one shared
+// string region must not expand a 16 MiB input into gigabytes of
+// copied strings, so the summed original+translation lengths are
+// capped at the catalog byte budget a stored-once catalog obeys.
+pub const MAX_CATALOG_ENTRIES: u64 = 262144
+pub const MAX_MO_STRING_BYTES: u64 = 16777216
 
 // ---------- plural forms ----------
 
@@ -36,19 +43,17 @@ pub fn parse_plural_forms(value: str) -> Result<PluralForms, str> {
     for piece in value.split(";") {
         let part = piece.trim()
         if part.is_empty() { continue }
-        if part.starts_with("nplurals") {
-            let eq = find_opt(part, "=", 0)
-            if eq is .None { return .Err("bad Plural-Forms header: ${value}") }
-            let at = eq ?? 0
+        let eq = find_opt(part, "=", 0)
+        if eq is .None { return .Err("bad Plural-Forms header: ${value}") }
+        let at = eq ?? 0
+        let key = part[0..at].trim()
+        if key == "nplurals" {
             let parsed: Option<u64> = try std.num.parse_u64(part[at + 1..part.len()].trim())
             if parsed is .None {
                 return .Err("bad nplurals in Plural-Forms header: ${value}")
             }
             nplurals = parsed ?? 0
-        } else if part.starts_with("plural") {
-            let eq = find_opt(part, "=", 0)
-            if eq is .None { return .Err("bad Plural-Forms header: ${value}") }
-            let at = eq ?? 0
+        } else if key == "plural" {
             expression = part[at + 1..part.len()].trim().clone()
         } else {
             return .Err("bad Plural-Forms header: ${value}")
@@ -70,6 +75,7 @@ pub fn parse_plural_forms(value: str) -> Result<PluralForms, str> {
 // A malformed expression (only possible when built by hand, since
 // parse_plural_forms validates) selects form 0.
 pub fn PluralForms.index(f: PluralForms, n: i64) -> u64 {
+    if f.nplurals == 0 { return 0 }
     let count = if n < 0 { 0 } else { n }
     let r = eval_plural_expression(f.expression, count)
     let value = match r { .Ok(v) => v, .Err(_) => 0 }
@@ -124,6 +130,50 @@ fn expr_eat(mut p: ExprParser, text: str) -> bool {
     if p.src[p.pos..p.pos + text.len()] != text { return false }
     p.pos = p.pos + text.len()
     true
+}
+
+// Saturating arithmetic: a hostile header expression (n*n, a huge
+// literal plus one) or an extreme count must yield a clamped form
+// index, never an integer-overflow trap.
+fn sat_add(a: i64, b: i64) -> i64 {
+    if b > 0 && a > 9223372036854775807 - b { return 9223372036854775807 }
+    if b < 0 && a < (0 - 9223372036854775807 - 1) - b {
+        return 0 - 9223372036854775807 - 1
+    }
+    a + b
+}
+
+fn sat_sub(a: i64, b: i64) -> i64 {
+    if b < 0 && a > 9223372036854775807 + b { return 9223372036854775807 }
+    if b > 0 && a < (0 - 9223372036854775807 - 1) + b {
+        return 0 - 9223372036854775807 - 1
+    }
+    a - b
+}
+
+fn sat_mul(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 { return 0 }
+    let limit: i64 = 9223372036854775807
+    if a > 0 {
+        if b > 0 {
+            if a > limit / b { return limit }
+        } else if b < (0 - limit - 1) / a {
+            return 0 - limit - 1
+        }
+    } else if b > 0 {
+        if a < (0 - limit - 1) / b { return 0 - limit - 1 }
+    } else if a < limit / b {
+        return limit
+    }
+    a * b
+}
+
+fn sat_neg(a: i64) -> i64 {
+    if a == 0 - 9223372036854775807 - 1 {
+        9223372036854775807
+    } else {
+        0 - a
+    }
 }
 
 fn expr_ternary(mut p: ExprParser) -> i64 {
@@ -241,7 +291,19 @@ fn expr_shift(mut p: ExprParser) -> i64 {
     loop {
         if expr_eat(mut p, "<<") {
             let rhs = expr_additive(mut p)
-            value = if rhs < 0 || rhs >= 63 { 0 } else { value << rhs }
+            // Saturate instead of shifting bits past the sign.
+            value = if rhs < 0 || rhs >= 63 {
+                if value > 0 { 9223372036854775807 }
+                else if value < 0 { 0 - 9223372036854775807 - 1 }
+                else { 0 }
+            } else if value > 0 && value > 9223372036854775807 >> rhs {
+                9223372036854775807
+            } else if value < 0 &&
+                value < (0 - 9223372036854775807 - 1) >> rhs {
+                0 - 9223372036854775807 - 1
+            } else {
+                value << rhs
+            }
         } else if expr_eat(mut p, ">>") {
             let rhs = expr_additive(mut p)
             value = if rhs < 0 || rhs >= 63 { if value < 0 { -1 } else { 0 } } else { value >> rhs }
@@ -258,10 +320,10 @@ fn expr_additive(mut p: ExprParser) -> i64 {
         let b = expr_peek(mut p)
         if b == 43 {
             p.pos = p.pos + 1
-            value = value + expr_multiplicative(mut p)
+            value = sat_add(value, expr_multiplicative(mut p))
         } else if b == 45 {
             p.pos = p.pos + 1
-            value = value - expr_multiplicative(mut p)
+            value = sat_sub(value, expr_multiplicative(mut p))
         } else {
             break
         }
@@ -275,15 +337,21 @@ fn expr_multiplicative(mut p: ExprParser) -> i64 {
         let b = expr_peek(mut p)
         if b == 42 {
             p.pos = p.pos + 1
-            value = value * expr_unary(mut p)
+            value = sat_mul(value, expr_unary(mut p))
         } else if b == 47 {
             p.pos = p.pos + 1
             let rhs = expr_unary(mut p)
-            value = if rhs == 0 { 0 } else { value / rhs }
+            value = if rhs == 0 {
+                0
+            } else if value == 0 - 9223372036854775807 - 1 && rhs == 0 - 1 {
+                9223372036854775807
+            } else {
+                value / rhs
+            }
         } else if b == 37 {
             p.pos = p.pos + 1
             let rhs = expr_unary(mut p)
-            value = if rhs == 0 { 0 } else { value % rhs }
+            value = if rhs == 0 || rhs == 0 - 1 { 0 } else { value % rhs }
         } else {
             break
         }
@@ -300,7 +368,7 @@ fn expr_unary(mut p: ExprParser) -> i64 {
     }
     if b == 45 {
         p.pos = p.pos + 1
-        return 0 - expr_unary(mut p)
+        return sat_neg(expr_unary(mut p))
     }
     if b == 43 {
         p.pos = p.pos + 1
@@ -335,7 +403,7 @@ fn expr_primary(mut p: ExprParser) -> i64 {
             if p.pos >= p.src.len() { break }
             let d = p.src.byte(p.pos)
             if d < 48 || d > 57 { break }
-            if value > 922337203685477580 {
+            if value > (9223372036854775807 - (d - 48).to_i64()) / 10 {
                 p.failed = true
                 return 0
             }
@@ -618,9 +686,13 @@ fn catalog_from_parts(
     if !charset.is_empty() && !is_supported_charset(charset) {
         return .Err("unsupported catalog charset: ${charset}")
     }
+    if entries.len() > MAX_CATALOG_ENTRIES {
+        return .Err("catalog exceeds ${MAX_CATALOG_ENTRIES} entry budget")
+    }
     // Duplicate live entries and impossible plural form counts are
     // errors, matching msgfmt. Obsolete entries may repeat a msgid.
-    let seen = Vec.new<str>()
+    // A map keeps the check linear in the entry count.
+    let seen = Map.new<str, u64>()
     for e in entries {
         if e.has_plural && e.forms.len() > plurals.nplurals {
             return .Err("entry has ${e.forms.len()} plural forms but the catalog declares ${plurals.nplurals}: ${e.msgid}")
@@ -637,7 +709,7 @@ fn catalog_from_parts(
             if seen.contains(key) {
                 return .Err("duplicate entry: ${e.msgid}")
             }
-            seen.push(key)
+            seen.insert(key, 1)
         }
     }
     .Ok(PoCatalog { header: header.clone(), entries: entries.clone(), plurals: plurals })
@@ -724,7 +796,9 @@ fn po_string_literal(text: str, line_no: u64) -> Result<str, str> {
                     if i >= text.len() { break }
                     let digit = hex_value(text.byte(i))
                     if digit < 0 { break }
-                    value = value * 16 + digit.to_u64()
+                    // Reduce each step: an unbounded hex escape
+                    // must not overflow the accumulator.
+                    value = (value * 16 + digit.to_u64()) % 256
                     i = i + 1
                     any = true
                 }
@@ -898,9 +972,7 @@ fn po_append(mut b: PoBuilder, value: str, line_no: u64) -> Result<u64, str> {
     } else if b.target == 3 {
         b.msgid_plural.push(value)
     } else if b.target == 4 {
-        let joined = b.forms[b.target_index].clone()
-        joined.push(value)
-        b.forms[b.target_index] = joined
+        b.forms[b.target_index].push(value)
     } else if b.target == 5 {
         b.previous_context.push(value)
     } else if b.target == 6 {
@@ -1301,8 +1373,8 @@ pub fn parse_mo(bytes: Vec<u8>) -> Result<PoCatalog, str> {
     let count = mo_u32(bytes, 8, little_endian)
     let originals_at = mo_u32(bytes, 12, little_endian)
     let translations_at = mo_u32(bytes, 16, little_endian)
-    if count > 1000000 {
-        return .Err("MO catalog claims an implausible entry count".clone())
+    if count > MAX_CATALOG_ENTRIES + 1 {
+        return .Err("MO catalog exceeds ${MAX_CATALOG_ENTRIES} entry budget")
     }
     if originals_at + count * 8 > bytes.len() ||
         translations_at + count * 8 > bytes.len() {
@@ -1311,6 +1383,7 @@ pub fn parse_mo(bytes: Vec<u8>) -> Result<PoCatalog, str> {
     // First pass: raw string bytes, so the header can name the
     // charset the rest of the catalog is decoded with.
     let raw_pairs = Vec.new<(Vec<u8>, Vec<u8>)>()
+    let string_bytes: u64 = 0
     let i: u64 = 0
     loop {
         if i >= count { break }
@@ -1318,6 +1391,14 @@ pub fn parse_mo(bytes: Vec<u8>) -> Result<PoCatalog, str> {
         let o_at = mo_u32(bytes, originals_at + i * 8 + 4, little_endian)
         let t_len = mo_u32(bytes, translations_at + i * 8, little_endian)
         let t_at = mo_u32(bytes, translations_at + i * 8 + 4, little_endian)
+        // Amplification guard, checked before any copy: tables may
+        // point every entry at one shared string region, so the
+        // summed lengths — not the file size — bound the copies.
+        if o_len > MAX_MO_STRING_BYTES - string_bytes ||
+            t_len > MAX_MO_STRING_BYTES - string_bytes - o_len {
+            return .Err("MO string data exceeds ${MAX_MO_STRING_BYTES} byte budget")
+        }
+        string_bytes = string_bytes + o_len + t_len
         let original_r = mo_string_bytes(bytes, o_at, o_len)
         if original_r is .Err(msg) { return .Err(msg.clone()) }
         let translated_r = mo_string_bytes(bytes, t_at, t_len)
@@ -1347,6 +1428,19 @@ pub fn parse_mo(bytes: Vec<u8>) -> Result<PoCatalog, str> {
     let entries = Vec.new<PoEntry>()
     let sep = context_separator()
     for pair in raw_pairs {
+        // Bound the split before it allocates: an original holds
+        // msgid plus at most one plural, a translation at most
+        // the 16 forms nplurals can declare.
+        let original_nuls: u64 = 0
+        for b in pair.0 { if b == 0 { original_nuls = original_nuls + 1 } }
+        if original_nuls > 1 {
+            return .Err("MO original has more than one plural separator".clone())
+        }
+        let translated_nuls: u64 = 0
+        for b in pair.1 { if b == 0 { translated_nuls = translated_nuls + 1 } }
+        if translated_nuls > 15 {
+            return .Err("MO translation has more than 16 plural forms".clone())
+        }
         let original_r = decode_catalog_bytes(pair.0, charset)
         if original_r is .Err(msg) { return .Err(msg.clone()) }
         let original = match original_r { .Ok(v) => v, .Err(_) => "".clone() }
@@ -1469,20 +1563,43 @@ pub fn PoCatalog.to_mo(c: PoCatalog) -> Vec<u8> {
         let value = std.text.join(forms, nul)
         pairs.push((key, value))
     }
-    // Insertion sort by original string, as MO readers expect.
-    let i: u64 = 1
+    // Merge sort by original string, as MO readers expect; a
+    // quadratic sort would hang on a large catalog.
+    let width: u64 = 1
     loop {
-        if i >= pairs.len() { break }
-        let j = i
+        if width >= pairs.len() { break }
+        let merged = Vec.new<(str, str)>()
+        let start: u64 = 0
         loop {
-            if j == 0 { break }
-            if str_compare(pairs[j].0, pairs[j - 1].0) >= 0 { break }
-            let tmp = pairs[j].clone()
-            pairs[j] = pairs[j - 1].clone()
-            pairs[j - 1] = tmp
-            j = j - 1
+            if start >= pairs.len() { break }
+            let mid = if start + width > pairs.len() {
+                pairs.len()
+            } else {
+                start + width
+            }
+            let end = if start + width * 2 > pairs.len() {
+                pairs.len()
+            } else {
+                start + width * 2
+            }
+            let left = start
+            let right = mid
+            loop {
+                if left >= mid && right >= end { break }
+                if right >= end ||
+                    (left < mid &&
+                        str_compare(pairs[left].0, pairs[right].0) <= 0) {
+                    merged.push(pairs[left].clone())
+                    left = left + 1
+                } else {
+                    merged.push(pairs[right].clone())
+                    right = right + 1
+                }
+            }
+            start = start + width * 2
         }
-        i = i + 1
+        pairs = merged
+        width = width * 2
     }
     let count = pairs.len()
     let originals_at: u64 = 28
@@ -1548,10 +1665,8 @@ fn po_escape(s: str) -> str {
     out
 }
 
-fn po_directive(out: str, prefix: str, keyword: str, value: str) -> str {
-    let result = out.clone()
-    result.push("${prefix}${keyword} \"${po_escape(value)}\"\n")
-    result
+fn po_directive(mut out: str, prefix: str, keyword: str, value: str) {
+    out.push("${prefix}${keyword} \"${po_escape(value)}\"\n")
 }
 
 // Write the catalog back out as PO text: header, translator and
@@ -1594,31 +1709,31 @@ pub fn PoCatalog.to_po(c: PoCatalog) -> str {
         let prefix = if e.obsolete { "#~ " } else { "".clone() }
         let previous_prefix = if e.obsolete { "#~| " } else { "#| ".clone() }
         if e.has_previous_context {
-            out = po_directive(out, previous_prefix, "msgctxt", e.previous_context)
+            po_directive(mut out, previous_prefix, "msgctxt", e.previous_context)
         }
         if e.has_previous_id {
-            out = po_directive(out, previous_prefix, "msgid", e.previous_id)
+            po_directive(mut out, previous_prefix, "msgid", e.previous_id)
         }
         if e.has_previous_plural {
-            out = po_directive(out, previous_prefix, "msgid_plural", e.previous_plural)
+            po_directive(mut out, previous_prefix, "msgid_plural", e.previous_plural)
         }
         if e.has_context {
-            out = po_directive(out, prefix, "msgctxt", e.context)
+            po_directive(mut out, prefix, "msgctxt", e.context)
         }
-        out = po_directive(out, prefix, "msgid", e.msgid)
+        po_directive(mut out, prefix, "msgid", e.msgid)
         if e.has_plural {
-            out = po_directive(out, prefix, "msgid_plural", e.msgid_plural)
+            po_directive(mut out, prefix, "msgid_plural", e.msgid_plural)
             let i: u64 = 0
             for form in e.forms {
-                out = po_directive(out, prefix, "msgstr[${i}]", form)
+                po_directive(mut out, prefix, "msgstr[${i}]", form)
                 i = i + 1
             }
             if e.forms.is_empty() {
-                out = po_directive(out, prefix, "msgstr[0]", "")
+                po_directive(mut out, prefix, "msgstr[0]", "")
             }
         } else {
             let form = if e.forms.is_empty() { "".clone() } else { e.forms[0].clone() }
-            out = po_directive(out, prefix, "msgstr", form)
+            po_directive(mut out, prefix, "msgstr", form)
         }
     }
     out
@@ -1649,16 +1764,28 @@ pub fn Translator.add_gettext_catalog(
     // the same way JSON catalogs merge.
     let existing = t.gettext_catalogs.lookup(loc)
     if existing is .Some(previous) {
+        // Index incoming live keys so the merge stays linear.
+        let incoming_keys = Map.new<str, u64>()
+        for incoming in catalog.entries {
+            if !incoming.obsolete {
+                let key = if incoming.has_context {
+                    "${incoming.context}${context_separator()}${incoming.msgid}"
+                } else {
+                    incoming.msgid.clone()
+                }
+                incoming_keys.insert(key, 1)
+            }
+        }
         let merged_entries = Vec.new<PoEntry>()
         for e in previous.entries {
             let replaced = false
-            for incoming in catalog.entries {
-                if !incoming.obsolete && !e.obsolete &&
-                    incoming.msgid == e.msgid &&
-                    incoming.has_context == e.has_context &&
-                    (!incoming.has_context || incoming.context == e.context) {
-                    replaced = true
+            if !e.obsolete {
+                let key = if e.has_context {
+                    "${e.context}${context_separator()}${e.msgid}"
+                } else {
+                    e.msgid.clone()
                 }
+                replaced = incoming_keys.contains(key)
             }
             if !replaced { merged_entries.push(e.clone()) }
         }

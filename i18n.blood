@@ -583,7 +583,7 @@ fn abs_f64(v: f64) -> f64 { if v < 0.0 { 0.0 - v } else { v } }
 pub fn plural_category(locale: str, count: i64) -> str {
     let n = abs_i64(count)
     let capped: u64 = if n > 10 { 11 } else { n }
-    plural_category_abs(language_of(locale), capped, n % 1000000, false, n.to_f64())
+    plural_category_abs(language_of(locale), capped, n % 1000000, false, n.to_f64(), 0, 0)
 }
 
 pub fn plural_category_f(locale: str, value: f64) -> str {
@@ -594,12 +594,42 @@ pub fn plural_category_f(locale: str, value: f64) -> str {
     // Every f64 at or past 2^52 is a whole number.
     let whole = a >= 4503599627370496.0 || a == a.to_i64().to_f64()
     if !whole {
-        return plural_category_abs(language_of(locale), 0, 0, true, a)
+        // CLDR f/v operands from the shortest decimal spelling:
+        // hr/sr/bs and lv pick their fractional category from the
+        // visible fraction digits (1.1 is "one", 1.11 is lv "zero"),
+        // not from the integer part.
+        let frac_v: u64 = 0
+        let frac_f_mod100: u64 = 0
+        let spelled = parse_decimal("${a}")
+        if spelled is .Ok(dec) {
+            if dec.exponent < 0 {
+                frac_v = (0 - dec.exponent).to_u64()
+                let digits = dec.digits.clone()
+                let frac = if digits.len() > frac_v {
+                    digits[digits.len() - frac_v..digits.len()].clone()
+                } else {
+                    digits
+                }
+                let tail = if frac.len() > 2 {
+                    frac[frac.len() - 2..frac.len()].clone()
+                } else {
+                    frac
+                }
+                let j: u64 = 0
+                loop {
+                    if j >= tail.len() { break }
+                    frac_f_mod100 = frac_f_mod100 * 10 + (tail.byte(j) - 48).to_u64()
+                    j = j + 1
+                }
+            }
+        }
+        return plural_category_abs(
+            language_of(locale), 0, 0, true, a, frac_v, frac_f_mod100)
     }
     if a < 9223372036854775808.0 {
         let n = a.to_i64().to_u64()
         let capped: u64 = if n > 10 { 11 } else { n }
-        return plural_category_abs(language_of(locale), capped, n % 1000000, false, a)
+        return plural_category_abs(language_of(locale), capped, n % 1000000, false, a, 0, 0)
     }
     // Past i64 range the exact last digits come from the shortest
     // decimal spelling of the value, never from a lossy cast.
@@ -625,14 +655,16 @@ pub fn plural_category_f(locale: str, value: f64) -> str {
             }
         }
     }
-    plural_category_abs(language_of(locale), 11, mod_million, false, a)
+    plural_category_abs(language_of(locale), 11, mod_million, false, a, 0, 0)
 }
 
 // capped is the absolute integer count capped at 11 (every rule
 // only distinguishes counts up to 10), mod_million carries the
 // exact last six digits, and a is the absolute value, used for
-// the fr/pt "below 2" rule.
-fn plural_category_abs(lang: str, capped: u64, mod_million: u64, fraction: bool, a: f64) -> str {
+// the fr/pt "below 2" rule. For fractional counts frac_v is the
+// CLDR v operand (visible fraction digits) and frac_f_mod100 is
+// the CLDR f operand (those digits as an integer) modulo 100.
+fn plural_category_abs(lang: str, capped: u64, mod_million: u64, fraction: bool, a: f64, frac_v: u64, frac_f_mod100: u64) -> str {
     let n = capped
     // Languages with a single form for every count.
     for other_only in ["id", "ms", "ja", "zh", "ko", "th", "vi", "lo", "km", "my"] {
@@ -649,11 +681,30 @@ fn plural_category_abs(lang: str, capped: u64, mod_million: u64, fraction: bool,
     }
     if fraction {
         // Fractional counts: cs/sk and lt take "many", ro takes
-        // "few", and every other rule below takes "other".
+        // "few", hr/sr/bs and lv read the fraction digits (CLDR
+        // f/v operands), and every other rule below takes "other".
         if lang == "cs" || lang == "sk" || lang == "lt" {
             return "many".clone()
         }
         if lang == "ro" { return "few".clone() }
+        let f10 = frac_f_mod100 % 10
+        if lang == "hr" || lang == "sr" || lang == "bs" {
+            if f10 == 1 && frac_f_mod100 != 11 { return "one".clone() }
+            if f10 >= 2 && f10 <= 4 &&
+                (frac_f_mod100 < 12 || frac_f_mod100 > 14) {
+                return "few".clone()
+            }
+            return "other".clone()
+        }
+        if lang == "lv" {
+            if frac_v == 2 && frac_f_mod100 >= 11 && frac_f_mod100 <= 19 {
+                return "zero".clone()
+            }
+            if f10 == 1 && (frac_v != 2 || frac_f_mod100 != 11) {
+                return "one".clone()
+            }
+            return "other".clone()
+        }
         return "other".clone()
     }
     let r10 = mod_million % 10
