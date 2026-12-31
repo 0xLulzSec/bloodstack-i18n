@@ -99,12 +99,24 @@ untranslated text stays visible instead of rendering blank.
 
 The PO parser handles the header entry, `msgctxt`, `msgid_plural`
 with `msgstr[n]` forms, multiline strings, C escapes (`\n`, `\t`,
-`\"`, octal, hex), `#,` flags, `#:` references, and `#~` obsolete
+`\"`, octal, hex), translator comments (`#`), extracted comments
+(`#.`), `#,` flags, `#:` references, `#|` previous-untranslated
+records (also `#~|` after obsolete entries), and `#~` obsolete
 entries. Fuzzy, obsolete, and untranslated entries stay in the parsed
 catalog for inspection but never serve a lookup, matching what a
-compiled MO catalog contains. Malformed input returns `Result.Err`
-with a line number, never a panic. Catalog text is read as UTF-8; a
-header naming another charset is rejected with an error.
+compiled MO catalog contains; an obsolete entry never shadows a live
+entry with the same msgid. Duplicate live entries, a repeated
+`msgstr`, and more plural forms than the header declares are errors,
+as with msgfmt. Malformed input returns `Result.Err` with a line
+number, never a panic. Header keys are matched case-insensitively.
+PO text passed as a Blood `str` is UTF-8; `parse_po_bytes` /
+`t.add_po_bytes` accept raw bytes and transcode the declared
+charset (UTF-8, US-ASCII, ISO-8859-1, or windows-1252), and MO
+catalogs are decoded with their declared charset the same way. A
+header naming any other charset is rejected with an error.
+`catalog.to_po()` writes a catalog back out as PO text (comments,
+references, flags, previous records, and obsolete entries included)
+that parses back to the same lookups.
 
 The MO reader accepts little- and big-endian files, validates the
 magic number, revision, string tables, and NUL terminators, and
@@ -129,16 +141,24 @@ untranslated entries left out.
 | `catalog.header_value(key)` / `catalog.language()` / `catalog.charset()` | Header access |
 | `catalog.nplurals()` / `catalog.plural_index(n)` | The header plural rule |
 | `catalog.to_mo()` | Compiled MO bytes |
+| `catalog.to_po()` | PO text that parses back to the same catalog |
+| `parse_po_bytes(bytes)` / `t.add_po_bytes(locale, bytes)` | PO bytes, transcoded from the declared charset |
+| `entry.extracted_comments()` / `entry.previous_id()` | `#.` comments and `#|` previous msgid |
 
-Singular entries also merge into the plain message catalog under
-their msgid (context entries under `context\x04msgid`), so
-`translate()` finds them too.
+Singular entries (and the first form of plural entries) also merge
+into the plain message catalog under their msgid (context entries
+under `context\x04msgid`), so `translate()` finds them too. Loading
+a second gettext catalog into the same locale merges it — later
+entries win — instead of replacing the first. A plural entry is
+usable when any form is translated, even if form 0 is empty, and
+`to_mo()` pads plural forms to the declared `nplurals`.
 
 ### Plural-Forms expressions
 
 The header expression is evaluated as written — the C subset used in
-`Plural-Forms`: `n`, integer literals, parentheses, unary `!` and
-`-`, `*` `/` `%`, `+` `-`, comparisons, `&&`, `||`, and `?:`.
+`Plural-Forms`: `n`, integer literals, parentheses, unary `!`, `-`,
+`+`, and `~`, `*` `/` `%`, `+` `-`, `<<` `>>`, comparisons, bitwise
+`&` `^` `|`, `&&`, `||`, and `?:`, with C precedence.
 Division and remainder by zero yield 0, and the result is clamped
 into `0..nplurals-1`. A catalog with no `Plural-Forms` header uses
 the gettext default, `nplurals=2; plural=(n != 1)`. The pieces are
@@ -309,11 +329,26 @@ id-ID
 Sample catalog files live in `locales/en.json` and `locales/id.json`;
 gettext fixtures live in `fixtures/`.
 
+## Known limits
+
+- Catalog charsets beyond UTF-8, US-ASCII, ISO-8859-1, and
+  windows-1252 (for example ISO-8859-2 or UTF-16) are rejected.
+- Plural categories cover the languages in the table above; other
+  languages use the generic one/other rule. Date and time names are
+  English and Indonesian only, number grouping is the generic
+  3-digit pattern (no `en-IN` lakh grouping), and currency symbols
+  cover the codes listed above.
+- `catalog.to_mo()` writes no hash table (readers do not need one)
+  and `catalog.to_po()` writes one-line strings without wrapping.
+- Locale negotiation matches on language when no exact tag matches;
+  script subtags (`zh-Hant` vs `zh-Hans`) are not distinguished
+  beyond exact-tag matching.
+
 ## Development
 
 ```bash
 blood check
-blood test    # 33 tests
+blood test    # 44 tests
 blood run     # example program
 ```
 

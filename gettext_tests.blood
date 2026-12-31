@@ -140,7 +140,7 @@ test "po errors carry line numbers" {
         "msgid \"\"\nmsgstr \"Plural-Forms: nplurals=0; plural=0;\\n\"\n")
     assert bad_header is .Err(_)
     let bad_charset = parse_po(
-        "msgid \"\"\nmsgstr \"Content-Type: text/plain; charset=ISO-8859-1\\n\"\n")
+        "msgid \"\"\nmsgstr \"Content-Type: text/plain; charset=ISO-8859-2\\n\"\n")
     assert bad_charset is .Err(_)
 }
 
@@ -312,4 +312,154 @@ test "translator add_mo and plural context" {
         let bad = t.add_mo("id", Vec.new<u8>())
         assert bad is .Err(_)
     }
+}
+
+test "po catalogs merge into the same locale" {
+    let t = Translator.new("en-US")
+    let a = t.add_po("id", "msgid \"Hello\"\nmsgstr \"Halo\"\n")
+    let b = t.add_po("id", "msgid \"Bye\"\nmsgstr \"Dadah\"\nmsgid \"Hello\"\nmsgstr \"Halo lagi\"\n")
+    assert a is .Ok(1)
+    assert b is .Ok(2)
+    assert t.gettext("id", "Hello") == "Halo lagi"
+    assert t.gettext("id", "Bye") == "Dadah"
+    assert t.locales().contains("id")
+}
+
+test "obsolete entry does not shadow live entry" {
+    let parsed = parse_po("#~ msgid \"Hi\"\n#~ msgstr \"Lama\"\n\nmsgid \"Hi\"\nmsgstr \"Baru\"\n")
+    assert parsed is .Ok(_)
+    let catalog = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+    assert (catalog.translate("Hi") ?? "") == "Baru"
+    assert catalog.len() == 2
+}
+
+test "duplicate live entries are an error" {
+    assert parse_po("msgid \"Hi\"\nmsgstr \"Satu\"\n\nmsgid \"Hi\"\nmsgstr \"Dua\"\n") is .Err(_)
+    assert parse_po("msgid \"Hi\"\nmsgstr \"Satu\"\nmsgstr \"Dua\"\n") is .Err(_)
+    assert parse_po("msgid\"Hi\"\nmsgstr \"Satu\"\n") is .Err(_)
+    let too_many = "msgid \"\"\nmsgstr \"Plural-Forms: nplurals=1; plural=0;\\n\"\n\nmsgid \"a\"\nmsgid_plural \"b\"\nmsgstr[0] \"x\"\nmsgstr[1] \"y\"\n"
+    assert parse_po(too_many) is .Err(_)
+}
+
+test "previous entries and extracted comments" {
+    let text = "#. Shown on the home page\n# Translator note\n#, fuzzy\n#| msgid \"Old greeting\"\n#| \" continued\"\nmsgid \"New greeting\"\nmsgstr \"Salam baru\"\n\n#~ msgid \"Gone\"\n#~| msgid \"Older\"\n#~ msgstr \"Hilang\"\n"
+    let parsed = parse_po(text)
+    assert parsed is .Ok(_)
+    let catalog = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+    let entry = catalog.find("New greeting") ?? catalog.entries()[0].clone()
+    assert entry.extracted_comments().contains("Shown on the home page")
+    assert entry.comments().contains("Translator note")
+    assert (entry.previous_id() ?? "") == "Old greeting continued"
+    let gone = catalog.find("Gone") ?? catalog.entries()[0].clone()
+    assert gone.is_obsolete()
+    assert (gone.previous_id() ?? "") == "Older"
+}
+
+test "header keys are case insensitive" {
+    let parsed = parse_po("msgid \"\"\nmsgstr \"language: id\\nplural-forms: nplurals=1; plural=0;\\n\"\n\nmsgid \"Hi\"\nmsgstr \"Halo\"\n")
+    assert parsed is .Ok(_)
+    let catalog = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+    assert catalog.language() == "id"
+    assert catalog.nplurals() == 1
+    assert (catalog.header_value("LANGUAGE") ?? "") == "id"
+}
+
+test "plural expression bitwise and shift operators" {
+    assert (eval_plural_expression("(n & 1) ? 0 : 1", 3).ok() ?? -1) == 0
+    assert (eval_plural_expression("(n & 1) ? 0 : 1", 4).ok() ?? -1) == 1
+    assert (eval_plural_expression("n >> 1", 5).ok() ?? -1) == 2
+    assert (eval_plural_expression("n << 1 | 1", 2).ok() ?? -1) == 5
+    assert (eval_plural_expression("~n", 0).ok() ?? 0) == -1
+    assert (eval_plural_expression("n ^ 3", 1).ok() ?? -1) == 2
+}
+
+test "plural entry with empty first form reaches mo" {
+    let text = "msgid \"\"\nmsgstr \"Plural-Forms: nplurals=2; plural=(n != 1);\\n\"\n\nmsgid \"one\"\nmsgid_plural \"many\"\nmsgstr[0] \"\"\nmsgstr[1] \"banyak\"\n"
+    let parsed = parse_po(text)
+    assert parsed is .Ok(_)
+    let catalog = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+    assert (catalog.translate_plural("one", 5) ?? "") == "banyak"
+    let restored = match parse_mo(catalog.to_mo()) { .Ok(v) => v, .Err(_) => id_po() }
+    assert (restored.translate_plural("one", 5) ?? "") == "banyak"
+}
+
+test "ngettext singular only entry" {
+    let t = Translator.new("en-US")
+    let loaded = t.add_po("id", "msgid \"file\"\nmsgstr \"berkas\"\n")
+    assert loaded is .Ok(1)
+    assert t.ngettext("id", "file", "files", 3) == "berkas"
+}
+
+test "po round trip through to_po" {
+    provide { std.sys.Host } {
+        let catalog = match parse_po(fixture_text("fixtures/id.po")?) {
+            .Ok(v) => v, .Err(_) => id_po(),
+        }
+        let text = catalog.to_po()
+        let back = parse_po(text)
+        assert back is .Ok(_)
+        let restored = match back { .Ok(v) => v, .Err(_) => id_po() }
+        assert restored.language() == "id"
+        assert restored.nplurals() == 1
+        assert (restored.translate("Hello, {name}!") ?? "") == "Halo, {name}!"
+        assert (restored.translate_context("menu", "File") ?? "") == "Berkas"
+        assert (restored.translate_plural("{count} file", 5) ?? "") == "{count} berkas"
+        assert restored.translate("Draft greeting").is_none()
+        let draft = restored.find("Draft greeting") ?? restored.entries()[0].clone()
+        assert draft.is_fuzzy()
+        let old = restored.find("Old greeting") ?? restored.entries()[0].clone()
+        assert old.is_obsolete()
+        let menu = restored.find_in_context("menu", "File") ?? restored.entries()[0].clone()
+        assert menu.references().contains("app/menu.blood:12")
+    }
+}
+
+test "po bytes transcode latin1 and windows-1252" {
+    // "Café" in ISO-8859-1: é is the single byte 0xE9.
+    let po = "msgid \"\"\nmsgstr \"Content-Type: text/plain; charset=ISO-8859-1\\nLanguage: fr\\n\"\n\nmsgid \"Coffee\"\nmsgstr \"Caf"
+    let bytes = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= po.len() { break }
+        bytes.push(po.byte(i))
+        i = i + 1
+    }
+    bytes.push(233)
+    let tail = "\"\n"
+    let j: u64 = 0
+    loop {
+        if j >= tail.len() { break }
+        bytes.push(tail.byte(j))
+        j = j + 1
+    }
+    let parsed = parse_po_bytes(bytes)
+    assert parsed is .Ok(_)
+    let catalog = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+    assert catalog.charset() == "iso-8859-1"
+    assert (catalog.translate("Coffee") ?? "") == "Café"
+}
+
+test "mo catalog in latin1 charset" {
+    // Build an MO whose header declares ISO-8859-1 and whose
+    // translation holds a raw 0xE9 byte.
+    let catalog = match parse_po("msgid \"\"\nmsgstr \"Language: fr\\nContent-Type: text/plain; charset=ISO-8859-1\\n\"\n\nmsgid \"Coffee\"\nmsgstr \"Cafe\"\n") {
+        .Ok(v) => v, .Err(_) => id_po(),
+    }
+    let bytes = catalog.to_mo()
+    // Replace the final "Cafe" e with a raw latin1 é byte; the
+    // string length and NUL terminator stay the same.
+    let i = bytes.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        if bytes[i] == 101 && i + 1 < bytes.len() && bytes[i + 1] == 0 {
+            bytes[i] = 233
+            break
+        }
+    }
+    let parsed = parse_mo(bytes)
+    assert parsed is .Ok(_)
+    let restored = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+    assert restored.charset() == "iso-8859-1"
+    assert (restored.translate("Coffee") ?? "") == "Café"
 }

@@ -63,6 +63,9 @@ pub fn Translator.add_json(mut t: Translator, locale: str, json: str) -> Result<
 pub fn Translator.locales(t: Translator) -> Vec<str> {
     let out = Vec.new<str>()
     t.catalogs.for_each({ k, _v => out.push(k.clone()) })
+    t.gettext_catalogs.for_each({ k, _v =>
+        if !out.contains(k) { out.push(k.clone()) }
+    })
     out
 }
 
