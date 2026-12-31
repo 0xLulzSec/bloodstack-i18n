@@ -16,7 +16,7 @@ test "fuzz po mo and plural parsers deterministic corpus" {
     let po = trust_po_seed()
     let good = parse_po(po)
     assert good is .Ok(_)
-    let catalog = match good { .Ok(v) => v, .Err(_) => PoCatalog { header: Map.new<str, str>(), entries: Vec.new<PoEntry>(), plurals: default_plural_forms() } }
+    let catalog = match good { .Ok(v) => v, .Err(_) => po_catalog_new(Map.new<str, str>(), Vec.new<PoEntry>(), default_plural_forms()) }
     let mo = catalog.to_mo()
     assert parse_mo(mo) is .Ok(_)
     let alphabet = "msgidtrol[]\"\\n=;()?:%!&|<>+-*/0123456789 \t#"

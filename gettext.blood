@@ -650,6 +650,51 @@ pub struct PoCatalog {
     header: Map<str, str>
     entries: Vec<PoEntry>
     plurals: PluralForms
+    // Lookup index: catalog_index_key -> position in entries.
+    // Built by po_catalog_new, the one constructor every catalog
+    // in this package goes through, so find/translate are map
+    // lookups instead of a linear scan over up to 262144 entries
+    // repeated for every fallback locale.
+    index: Map<str, u64>
+}
+
+fn catalog_index_key(has_context: bool, context: str, msgid: str) -> str {
+    // Parsed catalogs reject the \x04 separator inside context
+    // and msgid, so this key cannot collide across the
+    // context/no-context boundary.
+    if has_context {
+        "c${context_separator()}${context}${context_separator()}${msgid}"
+    } else {
+        "n${context_separator()}${msgid}"
+    }
+}
+
+fn po_catalog_new(
+    header: Map<str, str>, entries: Vec<PoEntry>, plurals: PluralForms,
+) -> PoCatalog {
+    let index = Map.new<str, u64>()
+    let i: u64 = 0
+    loop {
+        if i >= entries.len() { break }
+        let e = entries[i]
+        let key = catalog_index_key(e.has_context, e.context, e.msgid)
+        let existing = index.lookup(key)
+        if existing is .None {
+            index.insert(key, i)
+        } else if entries[existing ?? 0].obsolete && !e.obsolete {
+            // An obsolete entry never shadows a live one with the
+            // same msgid; the first live (or first obsolete, when
+            // there is no live) record wins, as the old scan did.
+            index.insert(key, i)
+        }
+        i = i + 1
+    }
+    PoCatalog {
+        header: header.clone(),
+        entries: entries.clone(),
+        plurals: plurals.clone(),
+        index: index,
+    }
 }
 
 pub fn PoCatalog.len(c: PoCatalog) -> u64 { c.entries.len() }
@@ -722,16 +767,29 @@ pub fn PoCatalog.plural_index(c: PoCatalog, n: i64) -> u64 {
 }
 
 fn catalog_find(c: PoCatalog, has_context: bool, context: str, msgid: str) -> Option<PoEntry> {
-    // An obsolete entry never shadows a live one with the same msgid.
-    let obsolete_match: Option<PoEntry> = .None
-    for e in c.entries {
-        if e.msgid == msgid && e.has_context == has_context &&
-            (!has_context || e.context == context) {
-            if !e.obsolete { return .Some(e.clone()) }
-            if obsolete_match is .None { obsolete_match = .Some(e.clone()) }
-        }
+    let at = c.index.lookup(catalog_index_key(has_context, context, msgid))
+    if at is .Some(i) {
+        if i < c.entries.len() { return .Some(c.entries[i].clone()) }
+        return .None
     }
-    obsolete_match
+    if c.index.is_empty() && !c.entries.is_empty() {
+        // A hand-assembled catalog that bypassed po_catalog_new:
+        // fall back to the scan rather than reporting every
+        // entry missing. Catalogs this package builds always
+        // carry the index.
+        let obsolete_match: Option<PoEntry> = .None
+        for e in c.entries {
+            if e.msgid == msgid && e.has_context == has_context &&
+                (!has_context || e.context == context) {
+                if !e.obsolete { return .Some(e.clone()) }
+                if obsolete_match is .None {
+                    obsolete_match = .Some(e.clone())
+                }
+            }
+        }
+        return obsolete_match
+    }
+    .None
 }
 
 pub fn PoCatalog.find(c: PoCatalog, msgid: str) -> Option<PoEntry> {
@@ -802,6 +860,14 @@ pub fn PoCatalog.translate_plural_context(
 // Content-Type would otherwise resolve by map iteration order or
 // silent overwrite instead of the catalog author's one intent.
 fn parse_header_block(text: str, mut header: Map<str, str>) -> Result<u64, str> {
+    // Duplicate detection through a lowercased-key set built
+    // once: scanning the whole map per line made a header with
+    // many distinct fields quadratic inside the 16 MiB budget.
+    // The field count is also capped (real PO headers carry a
+    // dozen fields), which bounds every later linear header
+    // lookup and header merge.
+    let seen = Map.new<str, u64>()
+    header.for_each({ k, _v => seen.insert(ascii_lower(k), 1) })
     for line in text.split("\n") {
         let item = line.trim()
         if item.is_empty() { continue }
@@ -810,15 +876,14 @@ fn parse_header_block(text: str, mut header: Map<str, str>) -> Result<u64, str> 
             let key = item[0..at].trim()
             let value = item[at + 1..item.len()].trim()
             if !key.is_empty() {
-                let duplicate = false
-                header.for_each({ k, _v =>
-                    if ascii_lower(k) == ascii_lower(key) {
-                        duplicate = true
-                    }
-                })
-                if duplicate {
+                let lowered = ascii_lower(key)
+                if seen.contains(lowered) {
                     return .Err("duplicate header field".clone())
                 }
+                if seen.len() >= 512 {
+                    return .Err("too many header fields".clone())
+                }
+                seen.insert(lowered, 1)
                 header.insert(key.clone(), value.clone())
             }
         }
@@ -836,11 +901,7 @@ fn catalog_from_parts(
         if parsed is .Err(msg) { return .Err(msg.clone()) }
         plurals = match parsed { .Ok(v) => v, .Err(_) => default_plural_forms() }
     }
-    let charset = PoCatalog {
-        header: header.clone(),
-        entries: Vec.new<PoEntry>(),
-        plurals: plurals.clone(),
-    }.charset()
+    let charset = po_catalog_new(header.clone(), Vec.new<PoEntry>(), plurals.clone()).charset()
     if !charset.is_empty() && !is_supported_charset(charset) {
         return .Err("unsupported catalog charset".clone())
     }
@@ -933,7 +994,7 @@ fn catalog_from_parts(
             seen.insert(key, 1)
         }
     }
-    .Ok(PoCatalog { header: header.clone(), entries: entries.clone(), plurals: plurals })
+    .Ok(po_catalog_new(header.clone(), entries.clone(), plurals))
 }
 
 // Charsets catalog text can be decoded from. PO text arrives as a
@@ -1014,20 +1075,25 @@ fn po_string_literal(text: str, line_no: u64) -> Result<str, str> {
                 }
                 buf.push_byte(value.to_u8())
             } else if esc == 120 {
+                // \x takes one or two hex digits, as in C. An
+                // unbounded run reduced mod 256 would let
+                // "\x00000041" smuggle a byte past readers that
+                // stop at two digits and see different text.
                 let value: u64 = 0
-                let any = false
+                let digits: u64 = 0
                 loop {
-                    if i >= text.len() { break }
+                    if digits >= 2 || i >= text.len() { break }
                     let digit = hex_value(text.byte(i))
                     if digit < 0 { break }
-                    // Reduce each step: an unbounded hex escape
-                    // must not overflow the accumulator.
-                    value = (value * 16 + digit.to_u64()) % 256
+                    value = value * 16 + digit.to_u64()
                     i = i + 1
-                    any = true
+                    digits = digits + 1
                 }
-                if !any {
+                if digits == 0 {
                     return .Err("\\x without hex digits at line ${line_no}")
+                }
+                if i < text.len() && hex_value(text.byte(i)) >= 0 {
+                    return .Err("\\x escape has more than two hex digits at line ${line_no}")
                 }
                 buf.push_byte(value.to_u8())
             } else {
@@ -1036,6 +1102,13 @@ fn po_string_literal(text: str, line_no: u64) -> Result<str, str> {
                 return .Err("unknown escape at line ${line_no}")
             }
             continue
+        }
+        // Raw control bytes (tab excepted) have no place in a
+        // quoted catalog string: escapes spell them, and a raw
+        // CR/ESC/NUL-adjacent byte is how one reader's string
+        // becomes another reader's directive or terminal escape.
+        if (b < 32 && b != 9) || b == 127 {
+            return .Err("raw control byte in string at line ${line_no}")
         }
         buf.push_byte(b)
         i = i + 1
@@ -1311,7 +1384,8 @@ pub fn parse_po_with_limits(text: str, limits: ParseLimits) -> Result<PoCatalog,
                 if flushed is .Err(msg) { return .Err(msg.clone()) }
                 po_reset_current(mut b)
             }
-            let handled = po_previous_line(mut b, rest, line_no)
+            let handled = po_previous_line(
+                mut b, rest, line_no, directive.starts_with("#~|"))
             if handled is .Err(msg) { return .Err(msg.clone()) }
             continue
         }
@@ -1323,6 +1397,13 @@ pub fn parse_po_with_limits(text: str, limits: ParseLimits) -> Result<PoCatalog,
             obsolete_line = true
             directive = rest.clone()
         } else if directive.starts_with("#") {
+            // Comments precede an entry; one landing between
+            // msgctxt/msgid and msgstr is malformed, and a "#,
+            // fuzzy" there must not silently reclassify the entry
+            // being built.
+            if (b.has_context || b.has_msgid) && !b.has_msgstr {
+                return .Err("comment inside entry at line ${line_no}")
+            }
             // Comments after a complete entry belong to the next one.
             if b.has_msgid && b.has_msgstr {
                 let flushed = po_flush(mut b, line_no)
@@ -1341,11 +1422,22 @@ pub fn parse_po_with_limits(text: str, limits: ParseLimits) -> Result<PoCatalog,
                     }
                 }
             } else if directive.starts_with("#:") {
-                for piece in directive[2..directive.len()].clone().split(" ") {
-                    let reference = piece.trim()
-                    if !reference.is_empty() {
-                        b.references.push(reference.clone())
+                // References are whitespace-separated; splitting
+                // on space alone fused tab-separated references
+                // into one bogus path.
+                let refs = directive[2..directive.len()].clone()
+                let start: u64 = 0
+                let ri: u64 = 0
+                loop {
+                    if ri > refs.len() { break }
+                    if ri == refs.len() || refs.byte(ri) == 32 ||
+                        refs.byte(ri) == 9 || refs.byte(ri) == 13 {
+                        if ri > start {
+                            b.references.push(refs[start..ri].clone())
+                        }
+                        start = ri + 1
                     }
+                    ri = ri + 1
                 }
             } else if directive.starts_with("#.") {
                 let comment = directive[2..directive.len()].trim()
@@ -1403,7 +1495,24 @@ pub fn parse_po_with_limits(text: str, limits: ParseLimits) -> Result<PoCatalog,
                 return .Err("bad msgstr index at line ${line_no}")
             }
             let at = close ?? 0
-            let parsed_index: Option<u64> = try std.num.parse_u64(directive[7..at].trim())
+            // Canonical index only: "msgstr[ 1]" and "msgstr[01]"
+            // are spellings other readers reject or read
+            // differently, so they are errors here too.
+            let index_text = directive[7..at].clone()
+            let index_ok = !index_text.is_empty() &&
+                index_text.len() <= 2 &&
+                (index_text.len() == 1 || index_text.byte(0) != 48)
+            let di: u64 = 0
+            loop {
+                if di >= index_text.len() { break }
+                let db = index_text.byte(di)
+                if db < 48 || db > 57 { index_ok = false }
+                di = di + 1
+            }
+            if !index_ok {
+                return .Err("bad msgstr index at line ${line_no}")
+            }
+            let parsed_index: Option<u64> = try std.num.parse_u64(index_text)
             if parsed_index is .None {
                 return .Err("bad msgstr index at line ${line_no}")
             }
@@ -1496,7 +1605,20 @@ pub fn parse_po_with_limits(text: str, limits: ParseLimits) -> Result<PoCatalog,
 
 // One #| previous-untranslated line: msgctxt, msgid, msgid_plural,
 // or a string continuation of one of those.
-fn po_previous_line(mut b: PoBuilder, rest: str, line_no: u64) -> Result<u64, str> {
+fn po_previous_line(
+    mut b: PoBuilder, rest: str, line_no: u64, obsolete_previous: bool,
+) -> Result<u64, str> {
+    // A previous-entry record precedes its live entry. One
+    // landing after msgctxt/msgid (the caller already flushed
+    // any complete entry) would attach to an entry already
+    // under construction instead of the next one. The one
+    // established exception is the obsolete form: "#~ msgid"
+    // followed by "#~| msgid" before "#~ msgstr" records the
+    // previous string of that obsolete entry.
+    if (b.has_context || b.has_msgid) &&
+        !(b.obsolete && obsolete_previous) {
+        return .Err("previous-entry record inside entry at line ${line_no}")
+    }
     if rest.starts_with("\"") {
         // A #| continuation extends only a previous-entry field.
         // Without this check, a #| continuation after a live
@@ -1732,11 +1854,7 @@ fn po_header_charset(probe: str) -> str {
     if phase != 2 { return "".clone() }
     let header = Map.new<str, str>()
     let _parsed = parse_header_block(header_text, mut header)
-    PoCatalog {
-        header: header,
-        entries: Vec.new<PoEntry>(),
-        plurals: default_plural_forms(),
-    }.charset()
+    po_catalog_new(header, Vec.new<PoEntry>(), default_plural_forms()).charset()
 }
 
 // Parse PO catalog bytes, transcoding from the charset named in the
@@ -1760,9 +1878,7 @@ pub fn parse_po_bytes_with_limits(bytes: Vec<u8>, limits: ParseLimits) -> Result
 }
 
 fn context_separator() -> str {
-    let buf = std.bytes.Bytes.new()
-    buf.push_byte(4)
-    buf.to_str() ?? "".clone()
+    "\u{4}".clone()
 }
 
 // Read an MO binary catalog, little- or big-endian. Contexts ride
@@ -1786,8 +1902,11 @@ pub fn parse_mo_with_limits(bytes: Vec<u8>, limits: ParseLimits) -> Result<PoCat
         return .Err("not an MO catalog: bad magic number".clone())
     }
     let revision = mo_u32(bytes, 4, little_endian)
-    if revision / 65536 > 1 {
-        return .Err("unsupported MO revision ${revision / 65536}")
+    // Major 0 or 1, minor exactly 0: a nonzero minor names a
+    // format variant this reader does not implement, and
+    // ignoring it would silently misread the catalog.
+    if revision / 65536 > 1 || revision % 65536 != 0 {
+        return .Err("unsupported MO revision ${revision / 65536}.${revision % 65536}")
     }
     let count = mo_u32(bytes, 8, little_endian)
     let originals_at = mo_u32(bytes, 12, little_endian)
@@ -1820,6 +1939,17 @@ pub fn parse_mo_with_limits(bytes: Vec<u8>, limits: ParseLimits) -> Result<PoCat
         hash_at + hash_size * 4 > bytes.len()) {
         return .Err("MO hash table points past the end of the file".clone())
     }
+    // Hash entries are 0 (empty) or an original index + 1. This
+    // reader does not use the table, but a value past the entry
+    // count is a corrupt file other readers will dereference.
+    let hi: u64 = 0
+    loop {
+        if hi >= hash_size { break }
+        if mo_u32(bytes, hash_at + hi * 4, little_endian) > count {
+            return .Err("MO hash table entry out of range".clone())
+        }
+        hi = hi + 1
+    }
     // First pass: raw string bytes, so the header can name the
     // charset the rest of the catalog is decoded with.
     let raw_pairs = Vec.new<(Vec<u8>, Vec<u8>)>()
@@ -1848,6 +1978,17 @@ pub fn parse_mo_with_limits(bytes: Vec<u8>, limits: ParseLimits) -> Result<PoCat
         // land on a zero byte is not a string.
         if o_at < table_end || t_at < table_end {
             return .Err("MO string overlaps the header or string tables".clone())
+        }
+        // Nor may a string live inside the hash table: the same
+        // bytes cannot be both an index other readers follow
+        // and message text. The NUL terminator counts as part
+        // of the string region.
+        if hash_size > 0 {
+            let hash_end = hash_at + hash_size * 4
+            if (o_at < hash_end && hash_at < o_at + o_len + 1) ||
+                (t_at < hash_end && hash_at < t_at + t_len + 1) {
+                return .Err("MO string overlaps the hash table".clone())
+            }
         }
         let original_r = mo_string_bytes(bytes, o_at, o_len)
         if original_r is .Err(msg) { return .Err(msg.clone()) }
@@ -1894,11 +2035,7 @@ pub fn parse_mo_with_limits(bytes: Vec<u8>, limits: ParseLimits) -> Result<PoCat
             // Charset probe only; a malformed header (duplicate
             // field) is reported by the real parse below.
             let _probe_parsed = parse_header_block(header_text, mut probe_header)
-            let probe_catalog = PoCatalog {
-                header: probe_header,
-                entries: Vec.new<PoEntry>(),
-                plurals: default_plural_forms(),
-            }
+            let probe_catalog = po_catalog_new(probe_header, Vec.new<PoEntry>(), default_plural_forms())
             charset = probe_catalog.charset()
         }
     }
@@ -1986,9 +2123,7 @@ pub fn parse_mo_with_limits(bytes: Vec<u8>, limits: ParseLimits) -> Result<PoCat
 }
 
 fn nul_separator() -> str {
-    let buf = std.bytes.Bytes.new()
-    buf.push_byte(0)
-    buf.to_str() ?? "".clone()
+    "\u{0}".clone()
 }
 
 fn str_compare(a: str, b: str) -> i64 {
@@ -2287,43 +2422,47 @@ fn gettext_entry_key(e: PoEntry) -> str {
     }
 }
 
+// Decoded string bytes a catalog holds, saturating past the
+// cap so the sum itself cannot wrap.
+fn catalog_decoded_bytes(header: Map<str, str>, entries: Vec<PoEntry>) -> u64 {
+    let total: u64 = 0
+    header.for_each({ k, v =>
+        total = total + k.len() + v.len()
+        if total > MAX_MO_STRING_BYTES { total = MAX_MO_STRING_BYTES + 1 }
+    })
+    for e in entries {
+        total = total + e.context.len() + e.msgid.len() +
+            e.msgid_plural.len() + e.previous_context.len() +
+            e.previous_id.len() + e.previous_plural.len()
+        for form in e.forms { total = total + form.len() }
+        if total > MAX_MO_STRING_BYTES {
+            return MAX_MO_STRING_BYTES + 1
+        }
+    }
+    total
+}
+
 // Merge a parsed gettext catalog into `locale`. Singular usable
 // entries also land in the plain message catalog under their msgid
 // (context entries under "context\x04msgid"), so translate() finds
 // them too. Returns how many entries the catalog held, or 0 when
-// `locale` is not a valid tag and nothing was loaded.
+// `locale` is not a valid tag and nothing was loaded. A merge
+// whose result would pass the entry or decoded-byte catalog
+// budgets is refused whole (0, nothing mutated): repeated
+// disjoint loads must not grow one locale past the budgets a
+// single catalog obeys.
 pub fn Translator.add_gettext_catalog(
     mut t: Translator, locale: str, catalog: PoCatalog,
 ) -> u64 {
     let loc = normalize_locale(locale)
     if loc.is_empty() { return 0 }
     let count = catalog.entries.len()
-    // Keys the incoming catalog serves as a usable singular. An
-    // obsolete record for one of these keys rides along with its
-    // live replacement in the same catalog and must not evict it;
-    // an obsolete record with no live counterpart means the
-    // message was deleted and must evict the stale copy.
-    let usable_keys = Map.new<str, u64>()
-    for e in catalog.entries {
-        if entry_singular_usable(e) {
-            usable_keys.insert(gettext_entry_key(e), 1)
-        }
-    }
-    for e in catalog.entries {
-        let key = gettext_entry_key(e)
-        if entry_singular_usable(e) {
-            t.add_entry(loc, key, e.forms[0])
-        } else if !usable_keys.contains(key) {
-            // The newest catalog says this message is fuzzy,
-            // untranslated, plural-only, or obsolete with no live
-            // replacement: drop any stale plain copy so
-            // translate() and gettext() cannot disagree.
-            t.remove_entry(loc, key)
-        }
-    }
-    // Loading the same locale twice merges, later entries winning,
-    // the same way JSON catalogs merge.
+    if count > MAX_CATALOG_ENTRIES { return 0 }
+    // Build and budget-check the merged catalog before touching
+    // the plain message catalog, so a refused merge leaves the
+    // translator exactly as it was.
     let existing = t.gettext_catalogs.lookup(loc)
+    let merged = catalog.clone()
     if existing is .Some(previous) {
         // Index every incoming key, obsolete included, so the
         // merge stays linear and a deleted message evicts its
@@ -2340,17 +2479,22 @@ pub fn Translator.add_gettext_catalog(
             }
         }
         for e in catalog.entries { merged_entries.push(e.clone()) }
+        if merged_entries.len() > MAX_CATALOG_ENTRIES { return 0 }
         // Incoming header fields replace previous ones
         // case-insensitively, so a merged catalog never carries
         // both "Plural-Forms" and "plural-forms" for lookup to
-        // resolve by spelling instead of recency.
+        // resolve by spelling instead of recency. The incoming
+        // key set is built once; scanning it per previous field
+        // made the header merge quadratic.
+        let incoming_header_keys = Map.new<str, u64>()
+        catalog.header.for_each({ k, _v =>
+            incoming_header_keys.insert(ascii_lower(k), 1)
+        })
         let merged_header = Map.new<str, str>()
         previous.header.for_each({ k, v =>
-            let replaced = false
-            catalog.header.for_each({ ik, _iv =>
-                if ascii_lower(ik) == ascii_lower(k) { replaced = true }
-            })
-            if !replaced { merged_header.insert(k.clone(), v.clone()) }
+            if !incoming_header_keys.contains(ascii_lower(k)) {
+                merged_header.insert(k.clone(), v.clone())
+            }
         })
         catalog.header.for_each({ k, v => merged_header.insert(k.clone(), v.clone()) })
         let plurals = if header_lookup(catalog.header, "Plural-Forms").is_some() {
@@ -2358,14 +2502,55 @@ pub fn Translator.add_gettext_catalog(
         } else {
             previous.plurals.clone()
         }
-        t.gettext_catalogs.insert(loc, PoCatalog {
-            header: merged_header,
-            entries: merged_entries,
-            plurals: plurals,
-        })
-    } else {
-        t.gettext_catalogs.insert(loc, catalog.clone())
+        merged = po_catalog_new(merged_header, merged_entries, plurals)
     }
+    if merged.entries.len() > MAX_CATALOG_ENTRIES ||
+        catalog_decoded_bytes(merged.header, merged.entries) >
+            MAX_MO_STRING_BYTES {
+        return 0
+    }
+    // Keys the incoming catalog serves as a usable singular. An
+    // obsolete record for one of these keys rides along with its
+    // live replacement in the same catalog and must not evict it;
+    // an obsolete record with no live counterpart means the
+    // message was deleted and must evict the stale copy.
+    let usable_keys = Map.new<str, u64>()
+    for e in catalog.entries {
+        if entry_singular_usable(e) {
+            usable_keys.insert(gettext_entry_key(e), 1)
+        }
+    }
+    // Batched plain-catalog update: per-entry add_entry /
+    // remove_entry re-normalized the locale, re-looked-up the
+    // map, and rebuilt it on every eviction, making a large
+    // catalog merge quadratic.
+    let plain = t.catalogs.lookup(loc) ?? Map.new<str, str>()
+    let evict_keys = Map.new<str, u64>()
+    for e in catalog.entries {
+        let key = gettext_entry_key(e)
+        if entry_singular_usable(e) {
+            plain.insert(key, strip_bidi_controls(e.forms[0]))
+        } else if !usable_keys.contains(key) {
+            // The newest catalog says this message is fuzzy,
+            // untranslated, plural-only, or obsolete with no live
+            // replacement: drop any stale plain copy so
+            // translate() and gettext() cannot disagree.
+            evict_keys.insert(key, 1)
+        }
+    }
+    if !evict_keys.is_empty() {
+        let kept = Map.new<str, str>()
+        plain.for_each({ k, v =>
+            if !evict_keys.contains(k) {
+                kept.insert(k.clone(), v.clone())
+            }
+        })
+        plain = kept
+    }
+    t.catalogs.insert(loc.clone(), plain)
+    // Loading the same locale twice merges, later entries winning,
+    // the same way JSON catalogs merge.
+    t.gettext_catalogs.insert(loc, merged)
     count
 }
 
@@ -2377,11 +2562,7 @@ pub fn Translator.add_po(
     if parsed is .Err(msg) { return .Err(msg.clone()) }
     let catalog = match parsed {
         .Ok(v) => v,
-        .Err(_) => PoCatalog {
-            header: Map.new<str, str>(),
-            entries: Vec.new<PoEntry>(),
-            plurals: default_plural_forms(),
-        },
+        .Err(_) => po_catalog_new(Map.new<str, str>(), Vec.new<PoEntry>(), default_plural_forms()),
     }
     .Ok(t.add_gettext_catalog(locale, catalog))
 }
@@ -2394,11 +2575,7 @@ pub fn Translator.add_po_bytes(
     if parsed is .Err(msg) { return .Err(msg.clone()) }
     let catalog = match parsed {
         .Ok(v) => v,
-        .Err(_) => PoCatalog {
-            header: Map.new<str, str>(),
-            entries: Vec.new<PoEntry>(),
-            plurals: default_plural_forms(),
-        },
+        .Err(_) => po_catalog_new(Map.new<str, str>(), Vec.new<PoEntry>(), default_plural_forms()),
     }
     .Ok(t.add_gettext_catalog(locale, catalog))
 }
@@ -2411,11 +2588,7 @@ pub fn Translator.add_mo(
     if parsed is .Err(msg) { return .Err(msg.clone()) }
     let catalog = match parsed {
         .Ok(v) => v,
-        .Err(_) => PoCatalog {
-            header: Map.new<str, str>(),
-            entries: Vec.new<PoEntry>(),
-            plurals: default_plural_forms(),
-        },
+        .Err(_) => po_catalog_new(Map.new<str, str>(), Vec.new<PoEntry>(), default_plural_forms()),
     }
     .Ok(t.add_gettext_catalog(locale, catalog))
 }

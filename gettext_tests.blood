@@ -1,10 +1,16 @@
 namespace bloodstack_i18n
 
+// Fixtures live in the package root. Tests run from the root
+// (blood test .) and from examples/ (blood test ..), so resolve
+// against both package-relative locations instead of assuming
+// the caller's cwd is the root.
 fn fixture_text(path: str) -> str
     needs { std.sys.Fs }
     fails { std.sys.IoError, std.Malformed }
 {
-    std.sys.Fs.read_text(path)?
+    let direct: Option<str> = try std.sys.Fs.read_text(path)
+    if direct is .Some(v) { return v }
+    std.sys.Fs.read_text("../${path}")?
 }
 
 fn hex_bytes(text: str) -> Vec<u8> {
@@ -50,11 +56,7 @@ fn id_po() -> PoCatalog {
     assert parsed is .Ok(_)
     match parsed {
         .Ok(v) => v,
-        .Err(_) => PoCatalog {
-            header: Map.new<str, str>(),
-            entries: Vec.new<PoEntry>(),
-            plurals: default_plural_forms(),
-        },
+        .Err(_) => po_catalog_new(Map.new<str, str>(), Vec.new<PoEntry>(), default_plural_forms()),
     }
 }
 
@@ -531,7 +533,8 @@ test "po strict escapes and structure" {
     assert parse_po("msgid \"a\"\nmsgstr \"\\d\"\n") is .Err(_)
     assert parse_po("msgid \"a\"\nmsgstr \"\\400\"\n") is .Err(_)
     assert parse_po("msgid \"a\"\nmsgstr \"\\x\"\n") is .Err(_)
-    // A long hex escape reduces modulo 256 instead of overflowing.
+    // A hex escape past two digits is an error, not a value
+    // reduced modulo 256.
     let hexes = ""
     let i: u64 = 0
     loop {
@@ -922,11 +925,7 @@ test "gettext served text strips bidi controls" {
     assert parsed is .Ok(_)
     let catalog = match parsed {
         .Ok(v) => v,
-        .Err(_) => PoCatalog {
-            header: Map.new<str, str>(),
-            entries: Vec.new<PoEntry>(),
-            plurals: default_plural_forms(),
-        },
+        .Err(_) => po_catalog_new(Map.new<str, str>(), Vec.new<PoEntry>(), default_plural_forms()),
     }
     let entry = catalog.find("Pay")
     assert entry is .Some(e) && e.form(0) is .Some(v) &&
@@ -948,11 +947,7 @@ test "r4 gettext fallback bidi and crafted po output" {
     assert parsed is .Ok(_)
     let catalog = match parsed {
         .Ok(v) => v,
-        .Err(_) => PoCatalog {
-            header: Map.new<str, str>(),
-            entries: Vec.new<PoEntry>(),
-            plurals: default_plural_forms(),
-        },
+        .Err(_) => po_catalog_new(Map.new<str, str>(), Vec.new<PoEntry>(), default_plural_forms()),
     }
     let out = catalog.to_po()
     assert !out.contains("\r")
@@ -961,11 +956,7 @@ test "r4 gettext fallback bidi and crafted po output" {
     assert restored is .Ok(_)
     let restored_catalog = match restored {
         .Ok(v) => v,
-        .Err(_) => PoCatalog {
-            header: Map.new<str, str>(),
-            entries: Vec.new<PoEntry>(),
-            plurals: default_plural_forms(),
-        },
+        .Err(_) => po_catalog_new(Map.new<str, str>(), Vec.new<PoEntry>(), default_plural_forms()),
     }
     assert restored_catalog.translate("hello") is .Some("halo")
     assert restored_catalog.translate("evil") is .None
@@ -1014,4 +1005,221 @@ test "audit: previous-entry lines cannot corrupt the active entry" {
     assert a.previous_id() is .None
     let b = catalog2.find("B") ?? catalog2.entries()[0].clone()
     assert (b.previous_id() ?? "") == "OldB"
+}
+
+test "audit: po previous records, comments, index and escapes strict" {
+    // The ticket trigger: a #| continuation after a live msgid
+    // must not append to it.
+    assert parse_po(
+        "#| msgid \"old\"\nmsgid \"new\"\n#| \"evil\"\nmsgstr \"x\"\n")
+        is .Err(_)
+    // A #| record inside an entry under construction.
+    assert parse_po(
+        "msgid \"new\"\n#| msgid \"old\"\nmsgstr \"x\"\n") is .Err(_)
+    assert parse_po(
+        "msgid \"new\"\n#~| msgid \"old\"\nmsgstr \"x\"\n") is .Err(_)
+    assert parse_po(
+        "#~ msgid \"gone\"\n#| msgid \"old\"\n#~ msgstr \"x\"\n")
+        is .Err(_)
+    // The established obsolete form stays legal.
+    assert parse_po(
+        "#~ msgid \"gone\"\n#~| msgid \"old\"\n#~ msgstr \"x\"\n")
+        is .Ok(_)
+    // Comments and flags between msgid and msgstr.
+    assert parse_po(
+        "msgid \"a\"\n#, fuzzy\nmsgstr \"b\"\n") is .Err(_)
+    assert parse_po(
+        "msgid \"a\"\n# a note\nmsgstr \"b\"\n") is .Err(_)
+    assert parse_po(
+        "msgctxt \"c\"\n#: ref.c:1\nmsgid \"a\"\nmsgstr \"b\"\n")
+        is .Err(_)
+    // Positive edge: comments before the entry still attach.
+    let noted = parse_po("#, fuzzy\nmsgid \"a\"\nmsgstr \"b\"\n")
+    assert noted is .Ok(_)
+    let noted_catalog = match noted { .Ok(v) => v, .Err(_) => id_po() }
+    assert noted_catalog.translate("a").is_none()
+    // Tab-separated references are two references.
+    let refs = parse_po("#: a.c:1\tb.c:2\nmsgid \"a\"\nmsgstr \"b\"\n")
+    assert refs is .Ok(_)
+    let refs_catalog = match refs { .Ok(v) => v, .Err(_) => id_po() }
+    let refs_entry = refs_catalog.find("a") ??
+        refs_catalog.entries()[0].clone()
+    assert refs_entry.references().contains("a.c:1")
+    assert refs_entry.references().contains("b.c:2")
+    // Non-canonical msgstr indices.
+    let plural_head = "msgid \"a\"\nmsgid_plural \"as\"\n"
+    assert parse_po("${plural_head}msgstr[ 0] \"x\"\nmsgstr[1] \"y\"\n")
+        is .Err(_)
+    assert parse_po("${plural_head}msgstr[00] \"x\"\nmsgstr[1] \"y\"\n")
+        is .Err(_)
+    assert parse_po("${plural_head}msgstr[0] \"x\"\nmsgstr[1] \"y\"\n")
+        is .Ok(_)
+    // Raw control bytes in a string; a raw tab stays legal.
+    assert parse_po("msgid \"a\u{1}b\"\nmsgstr \"c\"\n") is .Err(_)
+    assert parse_po("msgid \"a\u{7f}b\"\nmsgstr \"c\"\n") is .Err(_)
+    assert parse_po("msgid \"a\tb\"\nmsgstr \"c\"\n") is .Ok(_)
+    // \x is one or two hex digits.
+    let hexed = parse_po("msgid \"a\"\nmsgstr \"\\x41\"\n")
+    assert hexed is .Ok(_)
+    let hexed_catalog = match hexed { .Ok(v) => v, .Err(_) => id_po() }
+    assert (hexed_catalog.translate("a") ?? "") == "A"
+    assert parse_po("msgid \"a\"\nmsgstr \"\\x414\"\n") is .Err(_)
+    assert parse_po("msgid \"a\"\nmsgstr \"\\x00000041\"\n") is .Err(_)
+}
+
+test "audit: catalog scale, merge budgets and mo validation" {
+    // A header with hundreds of distinct fields is refused
+    // instead of making duplicate detection quadratic; a
+    // normal-sized header parses.
+    let header_text = "msgid \"\"\nmsgstr \"\"\n"
+    let i: u64 = 0
+    loop {
+        if i >= 600 { break }
+        header_text.push("\"X-Field-${i}: v\\n\"\n")
+        i = i + 1
+    }
+    header_text.push("\nmsgid \"a\"\nmsgstr \"b\"\n")
+    assert parse_po(header_text) is .Err(_)
+    let small_header = "msgid \"\"\nmsgstr \"\"\n"
+    i = 0
+    loop {
+        if i >= 100 { break }
+        small_header.push("\"X-Field-${i}: v\\n\"\n")
+        i = i + 1
+    }
+    small_header.push("\nmsgid \"a\"\nmsgstr \"b\"\n")
+    assert parse_po(small_header) is .Ok(_)
+    // Index lookup: live beats obsolete in either order, and
+    // context separates identical msgids.
+    let live_first = parse_po(
+        "msgid \"Hi\"\nmsgstr \"Baru\"\n\n#~ msgid \"Hi\"\n#~ msgstr \"Lama\"\n")
+    assert live_first is .Ok(_)
+    let live_catalog = match live_first { .Ok(v) => v, .Err(_) => id_po() }
+    assert (live_catalog.translate("Hi") ?? "") == "Baru"
+    // A merge past the decoded-byte budget is refused whole:
+    // the second catalog loads nothing and the first still
+    // serves, in both the gettext and plain catalogs.
+    let chunk = ""
+    i = 0
+    loop {
+        if i >= 1024 { break }
+        chunk.push("x")
+        i = i + 1
+    }
+    let big = ""
+    i = 0
+    loop {
+        if i >= 9216 { break }
+        big.push(chunk)
+        i = i + 1
+    }
+    let t = Translator.new("en")
+    assert t.add_po("id", "msgid \"k1\"\nmsgstr \"${big}\"\n") is .Ok(1)
+    assert t.add_po("id", "msgid \"k2\"\nmsgstr \"${big}\"\n") is .Ok(0)
+    assert t.gettext("id", "k1").len() == big.len()
+    assert t.gettext("id", "k2") == "k2"
+    assert t.translate("id", "k2") == "k2"
+    // MO revision minor, hash contents, string/hash overlap.
+    let catalog = id_po()
+    let good = catalog.to_mo()
+    let minor = good.clone()
+    mo_put_u32(mut minor, 4, 1)
+    assert parse_mo(minor) is .Err(_)
+    let major = good.clone()
+    mo_put_u32(mut major, 4, 65536)
+    assert parse_mo(major) is .Ok(_)
+    let count = good[8].to_u64()
+    let hashed = good.clone()
+    mo_put_u32(mut hashed, 20, 1)
+    mo_put_u32(mut hashed, 24, good.len())
+    let hi: u64 = 0
+    loop {
+        if hi >= 4 { break }
+        hashed.push(0)
+        hi = hi + 1
+    }
+    mo_put_u32(mut hashed, good.len(), count + 1)
+    assert parse_mo(hashed) is .Err(_)
+    mo_put_u32(mut hashed, good.len(), count)
+    assert parse_mo(hashed) is .Ok(_)
+    // One entry: original "a" at 44, hash table at 46 holding
+    // the valid entry 1, translation pointing into the hash
+    // table itself.
+    let raw = Vec.filled<u8>(52, 0)
+    mo_put_u32(mut raw, 0, 2500072158)
+    mo_put_u32(mut raw, 8, 1)
+    mo_put_u32(mut raw, 12, 28)
+    mo_put_u32(mut raw, 16, 36)
+    mo_put_u32(mut raw, 20, 1)
+    mo_put_u32(mut raw, 24, 46)
+    mo_put_u32(mut raw, 28, 1)
+    mo_put_u32(mut raw, 32, 44)
+    mo_put_u32(mut raw, 36, 1)
+    mo_put_u32(mut raw, 40, 46)
+    raw[44] = 97
+    mo_put_u32(mut raw, 46, 1)
+    assert parse_mo(raw) is .Err(_)
+    // Positive edge: same layout, translation outside the hash.
+    mo_put_u32(mut raw, 40, 50)
+    raw[50] = 120
+    let raw_ok = parse_mo(raw)
+    assert raw_ok is .Ok(_)
+    let raw_catalog = match raw_ok { .Ok(v) => v, .Err(_) => id_po() }
+    assert (raw_catalog.translate("a") ?? "") == "x"
+}
+
+fn audit_entry(msgid: str) -> PoEntry {
+    let forms = Vec.new<str>()
+    forms.push("v".clone())
+    PoEntry {
+        context: "".clone(),
+        has_context: false,
+        msgid: msgid.clone(),
+        msgid_plural: "".clone(),
+        has_plural: false,
+        forms: forms,
+        fuzzy: false,
+        obsolete: false,
+        references: Vec.new<str>(),
+        flags: Vec.new<str>(),
+        comments: Vec.new<str>(),
+        extracted_comments: Vec.new<str>(),
+        previous_context: "".clone(),
+        has_previous_context: false,
+        previous_id: "".clone(),
+        has_previous_id: false,
+        previous_plural: "".clone(),
+        has_previous_plural: false,
+    }
+}
+
+test "audit: merge past the entry budget is refused whole" {
+    // Hand-built catalogs: parsing 262144 PO entries to reach
+    // the cap would exceed the per-case test timeout, and the
+    // merge budget is what is under test here.
+    let first_entries = Vec.new<PoEntry>()
+    let i: u64 = 0
+    loop {
+        if i >= 131073 { break }
+        first_entries.push(audit_entry("a${i}"))
+        i = i + 1
+    }
+    let second_entries = Vec.new<PoEntry>()
+    i = 0
+    loop {
+        if i >= 131073 { break }
+        second_entries.push(audit_entry("b${i}"))
+        i = i + 1
+    }
+    let t = Translator.new("en")
+    let first = po_catalog_new(
+        Map.new<str, str>(), first_entries, default_plural_forms())
+    assert t.add_gettext_catalog("id", first) == 131073
+    let second = po_catalog_new(
+        Map.new<str, str>(), second_entries, default_plural_forms())
+    assert t.add_gettext_catalog("id", second) == 0
+    assert t.gettext("id", "a0") == "v"
+    assert t.gettext("id", "a131072") == "v"
+    assert t.gettext("id", "b0") == "b0"
+    assert t.translate("id", "b0") == "b0"
 }
