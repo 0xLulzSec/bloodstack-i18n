@@ -25,6 +25,12 @@ expect_rc() { # wanted label command...
   fi
 }
 
+# CLDR label gate (NN06-2): unqualified CLDR claims on public
+# surfaces fail closed; the self-test proves the gate can go red
+# on bare-claim fixtures and on missing surfaces.
+run_cldr_gate() { python3 cldr-label-gate.py && python3 cldr-label-gate.py --self-test; }
+expect_rc 0 "cldr label gate + self-test" run_cldr_gate
+
 # README example, verbatim output (README "Example" section).
 run_example() { (cd examples && timeout 300 "$BLOOD_BIN" run); }
 expect_rc 0 "example blood run" run_example

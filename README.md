@@ -2,14 +2,16 @@
 
 Internationalization for **Blood Lang**, written in pure Blood: locale
 catalogs loaded from JSON or gettext PO/MO files, translation lookup
-with a fallback chain, CLDR plural rules, interpolation, exact
+with a fallback chain, hand-coded plural rules modelled on CLDR
+categories (unpinned; see `cldr_rules_version()` below),
+interpolation, exact
 decimal money formatting, and number, date, time, and time-zone
 conversion for `id-ID` and `en-US` (with generic rules for other
 locales). No FFI and no dependencies — one package.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.2.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.3.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_i18n", source: .Path { path: "../bloodstack-i18n" }, caps: [] }
@@ -311,8 +313,8 @@ Categories are `zero`, `one`, `two`, `few`, `many`, and `other`:
 | Locale | Rule |
 |---|---|
 | `id`, `ms`, `ja`, `zh`, `ko`, `th`, `lo`, `km`, `my` | `other` for every count |
-| `vi` | `one` below 1 and at exactly 1 (CLDR 49), else `other` |
-| `en` and the generic rule | `one` for exactly 1, else `other` |
+| `vi` | `one` below 1 and at exactly 1 (hand-adjusted following CLDR 49 as a reference; provenance, not a pin), else `other` |
+| `en` | `one` for exactly 1, else `other` |
 | `fr`, `pt` | `one` below 2, `many` for exact millions, else `other` |
 | `pt-PT`, `es`, `it`, `ca` | `one` at exactly 1, `many` for exact millions, else `other` |
 | `ru`, `uk`, `be`, `pl` | `one` / `few` / `many` by last digits |
@@ -325,9 +327,20 @@ Categories are `zero`, `one`, `two`, `few`, `many`, and `other`:
 | `ga`, `cy` | `one` / `two` / `few` / `many` (and `zero` for `cy`) |
 
 Indonesian therefore needs only the `other` form, while English needs
-`one` and `other`. The rules follow the CLDR cardinal rules for every
-language in the table, fractional counts included (`vi` per CLDR 49),
-and the test suite carries vectors for each one.
+`one` and `other`. These are hand-coded rules modelled on CLDR
+cardinal categories for the languages in the table (unpinned, not
+generated from or pinned to a CLDR release or data file), fractional
+counts included, and the test suite carries characterization vectors
+for each one. The `vi` rule was hand-adjusted following CLDR 49 as a
+reference (provenance, not a pin; unpinned); the rest was
+spot-checked against ICU (version not recorded, unpinned), so no ICU
+version is claimed either. `cldr_rules_version()` returns
+`"unpinned-hand-coded-plural-ordinal-grouping-currency-clock-vi-ref-cldr49"`
+so callers can detect this unpinned state, and
+`cldr_rules_version_checked(requested)` accepts only that exact
+string and returns an explicit error for any other requested
+version, including a bare CLDR release number (unpinned here, so
+never accepted).
 `plural_category(locale, count)` reads its integer count exactly,
 with no float in between, so counts past 2^53 keep their true last
 digits. Categories can depend on the visible representation, not
@@ -337,17 +350,35 @@ reads decimal text exactly and returns `Result`; the float form
 `plural_category_f(locale, value)` sees only the value and its
 shortest spelling, so it cannot tell `1` from `1.0`.
 `plural_categories(locale)` lists the categories a rule can produce.
-Negative counts read by absolute value. Languages outside the table
-use the generic one/other rule — a compatibility fallback, not a
-CLDR claim for those languages.
+Negative counts read by absolute value. The table above is the whole
+supported set: `plural_supported_locales()` lists its 32 rule keys
+(31 languages plus region-sensitive `pt-PT`, detected through script
+subtags too, so `pt-Latn-PT` is `pt-PT` while `pt-BR` stays `pt`)
+and `plural_supported(locale)` tests a tag against it. A locale
+outside the table — `de`, `hi`, an alias landing outside it such as
+`iw`→`he`, a private-use tag, or an invalid tag — has no rule here:
+the plain entry points fall back to `other` / `["other"]` instead of
+guessing a one/other rule, `plural_category_decimal` returns
+`Result.Err`, and the checked entry points
+(`plural_category_checked`, `plural_category_f_checked`,
+`plural_category_decimal_checked`, `plural_categories_checked`,
+`ordinal_category_checked`, `ordinal_categories_checked`) return an
+explicit error naming the normalized locale, or `invalid plural
+locale` for a tag that does not normalize. A `Translator` catalog in
+an unsupported language likewise serves its `.other` form, while a
+supported catalog serving an unsupported request keeps the serving
+locale's rule.
 
-Ordinals ("1st", "2nd", "3rd") follow the CLDR ordinal rules for the
-same languages: `ordinal_category(locale, count)`,
+Ordinals ("1st", "2nd", "3rd") come from hand-coded rules modelled
+on CLDR ordinal categories (unpinned, not pinned to a CLDR release)
+for the same languages: `ordinal_category(locale, count)`,
 `ordinal_categories(locale)`, and `t.ordinal(locale, key, count,
 params)` over `<key>.<category>` catalog suffixes, exactly like
 `t.plural`. English splits one/two/few/other by last digits, `fr`
 takes `one` at exactly 1, `uk` takes `few` at 3, 23, … (not 13),
-and `ar`/`ru`/`id` are `other` for every count.
+and `ar`/`ru`/`id` are `other` for every count. An unsupported
+locale is `other` in the plain calls and an error in
+`ordinal_category_checked` / `ordinal_categories_checked`, as above.
 
 ## Number, percent, and currency formatting
 
@@ -364,23 +395,51 @@ and `ar`/`ru`/`id` are `other` for every count.
 follow the same pattern; anything else uses the `en-US` separators.
 The Indian numbering system groups the last three digits, then
 pairs — `en-IN` and `hi` render 12345678 as `1,23,45,678` and
-100000 as `1,00,000` — for the CLDR languages that carry the
-pattern (`hi`, `bn`, `ta`, `te`, `mr`, `gu`, `ml`, `pa`, `or`,
-`as`, `ne`, `kok`, `sa`, in any region) and for English in India
-only; `kn-IN` and `ur-IN` keep three-digit grouping, matching
-CLDR. Digits themselves stay Latin.
+100000 as `1,00,000` — for the languages in this hand-coded list
+modelled on CLDR grouping data (unpinned, not generated from a CLDR
+data file) that carry the pattern (`hi`, `bn`, `ta`, `te`, `mr`,
+`gu`, `ml`, `pa`, `or`, `as`, `ne`, `kok`, `sa`, in any region) and
+for English in India only; `kn-IN` and `ur-IN` keep three-digit
+grouping in this unpinned hand-coded table. Digits themselves stay
+Latin.
 Formatting runs on decimal digits, never binary float arithmetic, so
 a float formats as the decimal it spells: `2.675` at two places is
 `2.68`, not `2.67`. NaN and infinities spell out as `NaN`, `inf`, and
 `-inf`. `format_number_decimal(locale, amount, decimals)` takes the
-amount as decimal text instead and keeps every digit of amounts of
-any length, returning `Result<str, str>` for malformed input.
+amount as decimal text instead and keeps every digit within the
+declared caps — at most 10,000 input characters, an exponent of
+at most 10,000, and at most 100 places — returning
+`Result<str, str>` for malformed input or input past a cap,
+never a silent truncation. (So `1e10000` renders its full
+10,001 digits, grouped; `1e10001` is an error.) The legacy
+float forms (`format_number`, `format_percent`,
+`format_currency_decimals`) clamp `decimals` above 10 to 10 —
+declared compatibility behavior; `format_number_checked`,
+`format_percent_checked`, and `format_currency_decimals_checked`
+error instead, and also error on non-finite values.
 
 Currency formatting uses each currency's exponent — the number of
 fraction digits it is formatted with. IDR, JPY, KRW, VND, HUF, and
 the other zero-decimal currencies use 0; BHD, JOD, KWD, LYD, OMR, and
-TND use 3; USD, EUR, and every other code use 2. Ask directly with
-`currency_exponent(code)`. Symbols are built in for IDR (`Rp`), USD
+TND use 3; USD, EUR, and the other codes in the hand-coded
+known-code table use 2. Ask directly with
+`currency_exponent(code)` — the legacy form, which reads every
+code outside the zero/three lists as 2, known or not (`XYZ`,
+`JP`, and `""` included; declared compatibility behavior).
+`currency_exponent_checked(code)` is the fail-closed form: it
+errors on a malformed code and on a well-shaped code the table
+does not know, without echoing the caller's code, so a typo
+such as `JP` for JPY cannot silently rescale an amount by 100.
+`format_currency_checked` and `format_currency_decimal_exact`
+build on it and likewise refuse unknown codes; the legacy
+`format_currency` still renders `XYZ` at scale 2 and an invalid
+code as `???` at scale 2, as declared here. These are display fraction digits
+modelled on CLDR currency data (unpinned hand-coded table, not
+generated from or pinned to a CLDR release; see
+`cldr_rules_version()`), and they are not ISO 4217 minor-unit
+exponents: IDR is 0 here against ISO 4217 exponent 2, IQD and COP
+are 0 against ISO 4217 exponents 3 and 2, and HUF is 0 against ISO
+4217 exponent 2. Symbols are built in for IDR (`Rp`), USD
 (`$`), EUR (`€`), GBP (`£`), JPY (`¥`), KRW (`₩`), SGD (`S$`), AUD
 (`A$`), MYR (`RM`), THB (`฿`), CNY (`¥`), INR (`₹`), VND (`₫`), PHP
 (`₱`), HKD (`HK$`), NZD (`NZ$`), and BRL (`R$`); a code without a
@@ -400,12 +459,27 @@ parse_money_minor("26.75", "USD")                  // .Ok(2675)
 parse_money_minor("1.005", "USD")                  // .Err: excess precision
 ```
 
-`format_currency_decimal` rounds half away from zero at the currency
-exponent; `format_money_minor` renders integer minor units with no
-rounding at all, across the full `i64` range; `parse_money_minor`
-converts decimal text back to minor units and rejects amounts with
-more precision than the exponent holds, and amounts outside the
-`i64` minor-unit range, instead of rounding them silently.
+`format_currency_decimal` is display-only: it always rounds
+half away from zero at the currency exponent (the only rounding
+mode — there is no half-even or truncate mode), so `"1.005"`
+USD displays as `$1.01` and a rounded display string must
+never be read back as a ledger record. `parse_money_minor` is
+the ledger direction and rejects that same amount;
+`format_currency_decimal_exact` is its display twin, erroring
+on excess precision (trailing zeros such as `"1.500"` USD are
+exact and pass). `format_money_minor` renders integer minor
+units with no rounding at all, across the full `i64` range;
+`parse_money_minor` converts decimal text back to minor units
+and rejects amounts with more precision than the exponent
+holds, and amounts outside the `i64` minor-unit range, instead
+of rounding them silently. The accepted amount grammar is
+`[+-] (digits ["." [digits]] | "." digits) [eE [+-] digits]`
+with edge whitespace trimmed — so `+26.75`, `.75`, `26.`, and
+`1.2e1` parse, while grouping commas (`1,234.00`) do not. "Minor"
+in both names means units of the display exponent above (modelled
+on CLDR currency data, unpinned), not ISO 4217 minor units:
+`parse_money_minor("1.00", "IDR")` is `.Ok(1)`, not 100, and
+`format_money_minor("en-US", 100, "IDR")` renders `Rp100`.
 
 ## Date and time formatting
 
@@ -493,6 +567,25 @@ silent shift. `unix_from_zoned_fold(..., second_occurrence)` resolves
 an overlap by choosing its first (daylight-time) or second
 (standard-time) occurrence; a gap stays an error in both.
 
+**Breaking format change (declared):** `format_unix_datetime_zone`
+always appends the numeric UTC offset — `… WIB` became
+`… WIB (UTC+07:00)` — because abbreviations alone are ambiguous
+(CST/BST/IST). The suffix grammar is ` (UTC+HH:MM)` or
+` (UTC-HH:MM)`: one space, explicit sign, two-digit zero-padded
+hour and minute, following the instant (Chicago renders
+`CST (UTC-06:00)` in winter and `CDT (UTC-05:00)` in summer).
+Consumers matching, snapshotting, or parsing the exact string
+must update. Migration: do not parse display strings — store
+unix seconds plus the zone id and format only when displaying.
+If parsing is unavoidable, dual-read during transition (accept
+the old bare abbreviation and the new suffix, e.g. strip
+` \(UTC[+-]\d{2}:\d{2}\)$` before a legacy parser) and compare
+instants, not stored strings; old stored strings need no mass
+rewrite. There is no legacy-format toggle or abbreviation-only
+variant. Snapshot diffs from this change should touch only the
+offset suffix; a diff that also moves the clock is a bug, not
+migration. `format_unix_datetime_utc` is unchanged.
+
 ## Locale negotiation
 
 Pick the best loaded locale for a wish list or an `Accept-Language`
@@ -500,19 +593,44 @@ header value. An exact tag wins, then the closest related tag (a
 bare-language catalog beats a sibling region, and `zh-Hant` prefers
 a Traditional catalog over a Simplified one), then the default.
 `q` weights are honored, with the RFC 7231 qvalue grammar (`0`,
-`0.`, `0.125`, `1`, `1.`, `1.000`); malformed entries — including a
-bare `;q` with no value — are skipped, never read as weight 1. The
+`0.`, `0.125`, `1`, `1.`, `1.000`); a valid tag with a malformed
+`q` — including a bare `;q` with no value — is rejected as if
+`q=0`, never skipped and never read as weight 1, so a readable
+refusal cannot be dropped and then served as the default. That is
+fail-closed: a malformed positive weight (`q=2`, `q=1.001`) also
+rejects its tag. Only an invalid tag is skipped, since it names no
+candidate that could be rejected. The
 header is scanned piece by piece with caps on examined bytes
 (64 KiB), pieces, and parameters per piece — a piece past the
-parameter cap is malformed without walking its remaining segments —
-so an oversized header is never materialized whole. The wish-list
-form examines at most 256 wishes. Error messages never echo caller
+parameter cap is malformed, rejects its tag, and is not walked
+through its remaining segments —
+so an oversized header is never materialized whole. When the
+header is truncated at 64 KiB, only pieces terminated by a comma
+inside the examined region are parsed; the partial tail piece is
+dropped whole, so a refusal cut mid-tag can never be misread as
+a positive wish for a different tag. The wish-list form examines
+at most 256 wishes, and both forms examine at most the first 256
+`available` entries (duplicates after normalization collapse to
+one); entries past that cap are ignored, never selected. Error messages never echo caller
 or catalog text, so an invalid locale, currency code, amount, or
 msgid cannot inject newlines or other content into logs.
 
-A `q=0` range is an explicit rejection, and a locale it covers is
-never selected — not through a broader positive range, not through
-`*`, and not as the default. The most specific covering range
+A `q=0` range is an explicit rejection, and within the examined
+caps above a locale it covers is never selected — not through a
+broader positive range, not through `*`, and not as the default.
+A refusal past the caps (after 64 KiB, or in a piece past the
+256th) is not examined and so cannot be honored; that anti-DoS
+bound is declared here rather than hidden behind "never". Ranges
+compare after normalization: the legacy alias `sh` is the range
+`sr-Latn`, so `sh;q=0` rejects a `sr-Latn` catalog but not a bare
+`sr` one, while `sr;q=0` rejects both; an extension range covers
+only itself (`en-u-ca-buddhist;q=0` rejects neither `en` nor
+`en-US`); a grandfathered tag covers itself (`i-klingon;q=0`
+rejects an `i-klingon` catalog). The default serves only when it
+is itself in `available` (and not rejected); otherwise the first
+available locale that is not rejected serves, and `""` when
+there is none — the wildcard and no-match paths agree, in both
+`negotiate` and `negotiate_accept_language`. The most specific covering range
 decides, so `en-US;q=0, en;q=0.8` rejects `en-US` yet accepts
 `en-GB`, while `id;q=0, id-ID;q=0.9` accepts `id-ID` and rejects
 every other `id` tag. When the default itself is rejected, the
@@ -603,15 +721,22 @@ gettext fixtures live in `fixtures/`.
   `selectordinal` subset in `format_selectordinal_message` only —
   no `plural`/`select` message syntax, collation, or
   transliteration.
-- Plural rules are hand-maintained per language in the table above
-  with test vectors, not generated from a pinned CLDR data file;
-  `vi` follows CLDR 49, the rest are cross-checked against ICU.
+- Plural, ordinal, Indian-grouping, currency-exponent, and
+  English 12-hour-clock tables are hand-maintained (unpinned) with
+  characterization test vectors, not generated from or pinned to a
+  CLDR release or data file; `cldr_rules_version()` returns
+  `"unpinned-hand-coded-plural-ordinal-grouping-currency-clock-vi-ref-cldr49"`.
+  The `vi` rule was hand-adjusted following CLDR 49 as a reference
+  (provenance, not a pin; unpinned), and the rest was spot-checked
+  against ICU (version not recorded, unpinned). Currency exponents
+  are display fraction digits modelled on CLDR currency data
+  (unpinned), not ISO 4217 minor-unit exponents.
 
 ## Development
 
 ```bash
 blood check
-blood test --release    # 124 tests, including deterministic PO/MO/plural
+blood test --release    # 148 tests, including deterministic PO/MO/plural
               # parser fuzz and catalog/expression budget caps
               # (fuzz_tests.blood)
 cd examples && blood run     # example program
