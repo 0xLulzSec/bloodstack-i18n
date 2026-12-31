@@ -4,7 +4,8 @@
 English and an Indonesian JSON catalog, then prints a greeting in both
 locales, pluralized cart lines, a message served through the fallback
 chain, currency and number formatting, long dates, a Unix timestamp,
-and a negotiated locale.
+and gettext context and plural lookups from a PO catalog, and a
+negotiated locale.
 
 Run it from the package root:
 
@@ -27,6 +28,8 @@ $1,234.50
 5 Januari 2026
 January 5, 2026
 Kamis, 1 Januari 1970 00.00.00
+Berkas
+{count} berkas
 id-ID
 ```
 

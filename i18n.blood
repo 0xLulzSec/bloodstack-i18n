@@ -6,6 +6,7 @@ namespace bloodstack_i18n
 
 pub struct Translator {
     catalogs: Map<str, Map<str, str>>
+    gettext_catalogs: Map<str, PoCatalog>
     default_locale: str
     fallbacks: Vec<str>
 }
@@ -13,6 +14,7 @@ pub struct Translator {
 pub fn Translator.new(default_locale: str) -> Translator {
     Translator {
         catalogs: Map.new<str, Map<str, str>>(),
+        gettext_catalogs: Map.new<str, PoCatalog>(),
         default_locale: normalize_locale(default_locale),
         fallbacks: Vec.new<str>(),
     }

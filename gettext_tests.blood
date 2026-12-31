@@ -1,0 +1,315 @@
+namespace bloodstack_i18n
+
+fn fixture_text(path: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    std.sys.Fs.read_text(path)?
+}
+
+fn hex_bytes(text: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let high: i64 = -1
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let digit = hex_value(text.byte(i))
+        if digit >= 0 {
+            if high < 0 {
+                high = digit
+            } else {
+                out.push((high * 16 + digit).to_u8())
+                high = -1
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn id_po() -> PoCatalog {
+    let po_text = "".clone()
+    po_text.push("msgid \"\"\n")
+    po_text.push("msgstr \"\"\n")
+    po_text.push("\"Language: id\\n\"\n")
+    po_text.push("\"Content-Type: text/plain; charset=UTF-8\\n\"\n")
+    po_text.push("\"Plural-Forms: nplurals=1; plural=0;\\n\"\n")
+    po_text.push("\n")
+    po_text.push("msgctxt \"menu\"\n")
+    po_text.push("msgid \"File\"\n")
+    po_text.push("msgstr \"Berkas\"\n")
+    po_text.push("\n")
+    po_text.push("msgctxt \"verb\"\n")
+    po_text.push("msgid \"File\"\n")
+    po_text.push("msgstr \"Mengajukan\"\n")
+    po_text.push("\n")
+    po_text.push("msgid \"{count} file\"\n")
+    po_text.push("msgid_plural \"{count} files\"\n")
+    po_text.push("msgstr[0] \"{count} berkas\"\n")
+    let parsed = parse_po(po_text)
+    assert parsed is .Ok(_)
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => PoCatalog {
+            header: Map.new<str, str>(),
+            entries: Vec.new<PoEntry>(),
+            plurals: default_plural_forms(),
+        },
+    }
+}
+
+test "po header and plural forms" {
+    let catalog = id_po()
+    assert catalog.language() == "id"
+    assert catalog.charset() == "utf-8"
+    assert catalog.nplurals() == 1
+    assert catalog.plural_index(0) == 0
+    assert catalog.plural_index(1) == 0
+    assert catalog.plural_index(100) == 0
+    assert catalog.len() == 3
+    assert (catalog.header_value("Language") ?? "") == "id"
+    assert catalog.header_value("X-Absent").is_none()
+}
+
+test "po context separates identical msgids" {
+    let catalog = id_po()
+    assert (catalog.translate_context("menu", "File") ?? "") == "Berkas"
+    assert (catalog.translate_context("verb", "File") ?? "") == "Mengajukan"
+    assert catalog.translate("File").is_none()
+    assert catalog.translate_context("noun", "File").is_none()
+    let entry = catalog.find_in_context("menu", "File")
+    assert entry is .Some(_)
+    let found = entry ?? catalog.entries()[0].clone()
+    assert found.id() == "File"
+    assert (found.context() ?? "") == "menu"
+    assert found.plural_id().is_none()
+}
+
+test "po plural entry forms" {
+    let catalog = id_po()
+    assert (catalog.translate_plural("{count} file", 1) ?? "") == "{count} berkas"
+    assert (catalog.translate_plural("{count} file", 7) ?? "") == "{count} berkas"
+    let entry = catalog.find("{count} file")
+    let found = entry ?? catalog.entries()[0].clone()
+    assert (found.plural_id() ?? "") == "{count} files"
+    assert found.forms().len() == 1
+    assert (found.form(0) ?? "") == "{count} berkas"
+    assert found.form(1).is_none()
+}
+
+test "po fixture file with comments flags and obsolete entries" {
+    provide { std.sys.Host } {
+        let text = fixture_text("fixtures/id.po")?
+        let parsed = parse_po(text)
+        assert parsed is .Ok(_)
+        let catalog = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+        assert catalog.language() == "id"
+        assert catalog.nplurals() == 1
+        assert (catalog.translate("Hello, {name}!") ?? "") == "Halo, {name}!"
+        assert (catalog.translate_context("menu", "File") ?? "") == "Berkas"
+        assert (catalog.translate("A long message split over lines") ?? "") ==
+            "Pesan panjang yang terbagi beberapa baris"
+        assert (catalog.translate("Escaped \"quotes\" and\ta tab") ?? "") ==
+            "Kutip \"lolos\" dan\ttab"
+        // Fuzzy, untranslated, and obsolete entries stay in the
+        // catalog but never serve a lookup.
+        assert catalog.find("Draft greeting") is .Some(_)
+        assert catalog.translate("Draft greeting").is_none()
+        assert catalog.translate("Not translated yet").is_none()
+        assert catalog.translate("Old greeting").is_none()
+        let draft = catalog.find("Draft greeting") ?? catalog.entries()[0].clone()
+        assert draft.is_fuzzy()
+        assert draft.flags().contains("fuzzy")
+        let old = catalog.find("Old greeting") ?? catalog.entries()[0].clone()
+        assert old.is_obsolete()
+        let menu = catalog.find_in_context("menu", "File") ??
+            catalog.entries()[0].clone()
+        assert menu.references().contains("app/menu.blood:12")
+    }
+}
+
+test "po errors carry line numbers" {
+    assert parse_po("msgid \"unterminated\n") is .Err(_)
+    assert parse_po("msgstr \"orphan\"\n") is .Err(_)
+    assert parse_po("msgid \"a\"\n") is .Err(_)
+    assert parse_po("msgid \"a\"\nmsgstr \"b\" trailing\n") is .Err(_)
+    assert parse_po("bogus \"a\"\n") is .Err(_)
+    assert parse_po("\"continuation\"\n") is .Err(_)
+    assert parse_po("msgid \"a\"\nmsgid_plural \"b\"\nmsgstr[x] \"c\"\n") is .Err(_)
+    let bad_header = parse_po(
+        "msgid \"\"\nmsgstr \"Plural-Forms: nplurals=0; plural=0;\\n\"\n")
+    assert bad_header is .Err(_)
+    let bad_charset = parse_po(
+        "msgid \"\"\nmsgstr \"Content-Type: text/plain; charset=ISO-8859-1\\n\"\n")
+    assert bad_charset is .Err(_)
+}
+
+test "plural expression evaluation" {
+    let ru = parse_plural_forms("nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : 2);")
+    assert ru is .Ok(_)
+    let forms = match ru { .Ok(v) => v, .Err(_) => default_plural_forms() }
+    assert forms.count() == 3
+    assert forms.index(1) == 0
+    assert forms.index(21) == 0
+    assert forms.index(2) == 1
+    assert forms.index(22) == 1
+    assert forms.index(5) == 2
+    assert forms.index(11) == 2
+    assert forms.index(111) == 2
+    assert forms.index(0) == 2
+
+    let en = match parse_plural_forms("nplurals=2; plural=(n != 1);") {
+        .Ok(v) => v, .Err(_) => default_plural_forms(),
+    }
+    assert en.index(1) == 0
+    assert en.index(0) == 1
+    assert en.index(2) == 1
+
+    // Precedence, unary operators, division, and clamping.
+    assert (eval_plural_expression("1 + 2 * 3", 0).ok() ?? -1) == 7
+    assert (eval_plural_expression("!n", 0).ok() ?? -1) == 1
+    assert (eval_plural_expression("n / 2 + n % 2", 7).ok() ?? -1) == 4
+    assert (eval_plural_expression("n > 1 ? 2 : 0", 5).ok() ?? -1) == 2
+    assert eval_plural_expression("n +", 1) is .Err(_)
+    assert eval_plural_expression("(n", 1) is .Err(_)
+    assert parse_plural_forms("nplurals=2;") is .Err(_)
+    assert parse_plural_forms("plural=0;") is .Err(_)
+    let clamped = match parse_plural_forms("nplurals=2; plural=n;") {
+        .Ok(v) => v, .Err(_) => default_plural_forms(),
+    }
+    assert clamped.index(9) == 1
+    assert clamped.index(-3) == 0
+}
+
+test "ru fixture plural selection" {
+    provide { std.sys.Host } {
+        let text = fixture_text("fixtures/ru.po")?
+        let parsed = parse_po(text)
+        let catalog = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+        assert catalog.language() == "ru"
+        assert catalog.nplurals() == 3
+        assert (catalog.translate_plural("{count} apple", 1) ?? "") ==
+            "{count} яблоко"
+        assert (catalog.translate_plural("{count} apple", 3) ?? "") ==
+            "{count} яблока"
+        assert (catalog.translate_plural("{count} apple", 5) ?? "") ==
+            "{count} яблок"
+        assert (catalog.translate_context("menu", "File") ?? "") == "Файл"
+    }
+}
+
+test "mo fixture little endian" {
+    provide { std.sys.Host } {
+        let bytes = hex_bytes(fixture_text("fixtures/id.mo.hex")?)
+        assert bytes.len() > 28
+        let parsed = parse_mo(bytes)
+        assert parsed is .Ok(_)
+        let catalog = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+        assert catalog.language() == "id"
+        assert catalog.charset() == "utf-8"
+        assert catalog.nplurals() == 1
+        assert catalog.len() == 6
+        assert (catalog.translate("Hello, {name}!") ?? "") == "Halo, {name}!"
+        assert (catalog.translate_context("menu", "File") ?? "") == "Berkas"
+        assert (catalog.translate_context("verb", "File") ?? "") == "Mengajukan"
+        assert (catalog.translate_plural("{count} file", 5) ?? "") ==
+            "{count} berkas"
+        // Fuzzy and untranslated entries never reach an MO catalog.
+        assert catalog.find("Draft greeting").is_none()
+        assert catalog.find("Not translated yet").is_none()
+    }
+}
+
+test "mo fixture big endian" {
+    provide { std.sys.Host } {
+        let bytes = hex_bytes(fixture_text("fixtures/id-be.mo.hex")?)
+        let parsed = parse_mo(bytes)
+        assert parsed is .Ok(_)
+        let catalog = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+        assert catalog.language() == "id"
+        assert (catalog.translate_context("menu", "File") ?? "") == "Berkas"
+        assert (catalog.translate_plural("{count} file", 2) ?? "") ==
+            "{count} berkas"
+    }
+}
+
+test "mo errors" {
+    assert parse_mo(Vec.new<u8>()) is .Err(_)
+    let junk = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 40 { break }
+        junk.push(65)
+        i = i + 1
+    }
+    assert parse_mo(junk) is .Err(_)
+    provide { std.sys.Host } {
+        let bytes = hex_bytes(fixture_text("fixtures/id.mo.hex")?)
+        let truncated = bytes.slice(0, 40)
+        assert parse_mo(truncated) is .Err(_)
+        let clipped = bytes.slice(0, bytes.len() - 3)
+        assert parse_mo(clipped) is .Err(_)
+    }
+}
+
+test "mo round trip through to_mo" {
+    provide { std.sys.Host } {
+        let catalog = match parse_po(fixture_text("fixtures/ru.po")?) {
+            .Ok(v) => v, .Err(_) => id_po(),
+        }
+        let bytes = catalog.to_mo()
+        assert bytes[0] == 222
+        assert bytes[1] == 18
+        let back = parse_mo(bytes)
+        assert back is .Ok(_)
+        let restored = match back { .Ok(v) => v, .Err(_) => id_po() }
+        assert restored.language() == "ru"
+        assert restored.nplurals() == 3
+        assert (restored.translate("Hello") ?? "") == "Привет"
+        assert (restored.translate_context("menu", "File") ?? "") == "Файл"
+        assert (restored.translate_plural("{count} apple", 3) ?? "") ==
+            "{count} яблока"
+        assert (restored.translate_plural("{count} apple", 12) ?? "") ==
+            "{count} яблок"
+    }
+}
+
+test "translator gettext lookups walk the fallback chain" {
+    provide { std.sys.Host } {
+        let t = Translator.new("en-US")
+        let loaded = t.add_po("id-ID", fixture_text("fixtures/id.po")?)
+        assert loaded is .Ok(_)
+        assert t.gettext("id-ID", "Hello, {name}!") == "Halo, {name}!"
+        assert t.pgettext("id-ID", "menu", "File") == "Berkas"
+        assert t.pgettext("id-ID", "verb", "File") == "Mengajukan"
+        assert t.ngettext("id-ID", "{count} file", "{count} files", 1) ==
+            "{count} berkas"
+        assert t.ngettext("id-ID", "{count} file", "{count} files", 9) ==
+            "{count} berkas"
+        // Fuzzy text does not serve; the msgid comes back instead.
+        assert t.gettext("id-ID", "Draft greeting") == "Draft greeting"
+        assert t.gettext("id-ID", "Unseen message") == "Unseen message"
+        assert t.ngettext("fr-FR", "one thing", "many things", 1) == "one thing"
+        assert t.ngettext("fr-FR", "one thing", "many things", 4) == "many things"
+        // Singular entries also merge into the plain message catalog.
+        assert t.translate("id-ID", "Hello, {name}!") == "Halo, {name}!"
+        let bad = t.add_po("id-ID", "msgid \"broken\n")
+        assert bad is .Err(_)
+    }
+}
+
+test "translator add_mo and plural context" {
+    provide { std.sys.Host } {
+        let t = Translator.new("en-US")
+        let bytes = hex_bytes(fixture_text("fixtures/id.mo.hex")?)
+        let loaded = t.add_mo("id", bytes)
+        assert loaded is .Ok(6)
+        assert t.gettext("id-ID", "Hello, {name}!") == "Halo, {name}!"
+        assert t.pgettext("id-ID", "menu", "File") == "Berkas"
+        assert t.ngettext("id-ID", "{count} file", "{count} files", 3) ==
+            "{count} berkas"
+        assert t.npgettext("id-ID", "menu", "thing", "things", 2) == "things"
+        let bad = t.add_mo("id", Vec.new<u8>())
+        assert bad is .Err(_)
+    }
+}

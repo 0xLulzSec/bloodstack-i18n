@@ -1,10 +1,11 @@
 # bloodstack-i18n
 
 Internationalization for **Blood Lang**, written in pure Blood: locale
-catalogs loaded from JSON, translation lookup with a fallback chain,
-plural rules, interpolation, and number, date, time, and currency
-formatting for `id-ID` and `en-US` (with generic rules for other
-locales). No FFI and no dependencies — one package, one binary.
+catalogs loaded from JSON or gettext PO/MO files, translation lookup
+with a fallback chain, plural rules, interpolation, and number, date,
+time, and currency formatting for `id-ID` and `en-US` (with generic
+rules for other locales). No FFI and no dependencies — one package,
+one binary.
 
 ## Install
 
@@ -73,6 +74,83 @@ Ways to load messages:
 Loading the same locale twice merges; later entries win. Locale tags
 are normalized on the way in: `ID_id` and `id-id` both become `id-ID`
 (`normalize_locale`, plus `language_of` and `region_of` helpers).
+
+## Gettext PO and MO catalogs
+
+PO text and MO binary catalogs load into the same translator, with
+`msgctxt` contexts and plural selection driven by each catalog's own
+`Plural-Forms` header:
+
+```blood
+let loaded = t.add_po("id-ID", po_text)     // Result<u64, str>, entry count
+let loaded_mo = t.add_mo("ru", mo_bytes)    // Vec<u8> read from a .mo file
+
+t.gettext("id-ID", "Hello, {name}!")                       // Halo, {name}!
+t.pgettext("id-ID", "menu", "File")                        // Berkas
+t.pgettext("id-ID", "verb", "File")                        // Mengajukan
+t.ngettext("id-ID", "{count} file", "{count} files", 3)    // {count} berkas
+t.npgettext("ru", "menu", "thing", "things", 2)            // context + plural
+```
+
+Lookups walk the same fallback chain as `translate`. An entry found
+nowhere on the chain comes back as its msgid (for plurals, the
+singular at `n = 1` and the plural form at every other count), so
+untranslated text stays visible instead of rendering blank.
+
+The PO parser handles the header entry, `msgctxt`, `msgid_plural`
+with `msgstr[n]` forms, multiline strings, C escapes (`\n`, `\t`,
+`\"`, octal, hex), `#,` flags, `#:` references, and `#~` obsolete
+entries. Fuzzy, obsolete, and untranslated entries stay in the parsed
+catalog for inspection but never serve a lookup, matching what a
+compiled MO catalog contains. Malformed input returns `Result.Err`
+with a line number, never a panic. Catalog text is read as UTF-8; a
+header naming another charset is rejected with an error.
+
+The MO reader accepts little- and big-endian files, validates the
+magic number, revision, string tables, and NUL terminators, and
+decodes contexts (`context\x04msgid`) and NUL-separated plural
+originals and translations. `catalog.to_mo()` compiles a parsed
+catalog back to MO bytes — originals sorted, fuzzy, obsolete, and
+untranslated entries left out.
+
+| Call | Result |
+|---|---|
+| `parse_po(text)` | `Result<PoCatalog, str>` |
+| `parse_mo(bytes)` | `Result<PoCatalog, str>` from `Vec<u8>` |
+| `t.add_po(locale, text)` / `t.add_mo(locale, bytes)` | Merge into a translator; entry count |
+| `t.add_gettext_catalog(locale, catalog)` | Merge an already-parsed catalog |
+| `t.gettext(locale, msgid)` | Message, or the msgid itself |
+| `t.pgettext(locale, context, msgid)` | Context-scoped lookup |
+| `t.ngettext(locale, singular, plural, n)` | Plural form chosen by the header rule |
+| `t.npgettext(locale, context, singular, plural, n)` | Context plus plural |
+| `catalog.translate(msgid)` / `catalog.translate_context(ctx, msgid)` | `Option<str>` on one catalog |
+| `catalog.translate_plural(singular, n)` | `Option<str>` plural form |
+| `catalog.find(msgid)` / `catalog.find_in_context(ctx, msgid)` | The `PoEntry`, fuzzy and obsolete included |
+| `catalog.header_value(key)` / `catalog.language()` / `catalog.charset()` | Header access |
+| `catalog.nplurals()` / `catalog.plural_index(n)` | The header plural rule |
+| `catalog.to_mo()` | Compiled MO bytes |
+
+Singular entries also merge into the plain message catalog under
+their msgid (context entries under `context\x04msgid`), so
+`translate()` finds them too.
+
+### Plural-Forms expressions
+
+The header expression is evaluated as written — the C subset used in
+`Plural-Forms`: `n`, integer literals, parentheses, unary `!` and
+`-`, `*` `/` `%`, `+` `-`, comparisons, `&&`, `||`, and `?:`.
+Division and remainder by zero yield 0, and the result is clamped
+into `0..nplurals-1`. A catalog with no `Plural-Forms` header uses
+the gettext default, `nplurals=2; plural=(n != 1)`. The pieces are
+also available on their own: `parse_plural_forms(value)`,
+`PluralForms.index(n)`, and `eval_plural_expression(expr, n)`.
+
+Indonesian declares one form for every count
+(`nplurals=1; plural=0;`), while Russian declares three with a
+digit-based rule; both are exercised by the fixture catalogs in
+`fixtures/id.po` and `fixtures/ru.po`, alongside hex-encoded MO
+fixtures (`fixtures/id.mo.hex`, `fixtures/id-be.mo.hex`) that the
+tests decode and read.
 
 ## Lookup and the fallback chain
 
@@ -223,16 +301,19 @@ $1,234.50
 5 Januari 2026
 January 5, 2026
 Kamis, 1 Januari 1970 00.00.00
+Berkas
+{count} berkas
 id-ID
 ```
 
-Sample catalog files live in `locales/en.json` and `locales/id.json`.
+Sample catalog files live in `locales/en.json` and `locales/id.json`;
+gettext fixtures live in `fixtures/`.
 
 ## Development
 
 ```bash
 blood check
-blood test    # 20 tests
+blood test    # 33 tests
 blood run     # example program
 ```
 

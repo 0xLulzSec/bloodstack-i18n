@@ -1,0 +1,42 @@
+# Indonesian catalog fixture.
+msgid ""
+msgstr ""
+"Project-Id-Version: fixture 1.0\n"
+"Language: id\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+#: app/menu.blood:12
+msgctxt "menu"
+msgid "File"
+msgstr "Berkas"
+
+#: app/actions.blood:40
+msgctxt "verb"
+msgid "File"
+msgstr "Mengajukan"
+
+msgid "Hello, {name}!"
+msgstr "Halo, {name}!"
+
+msgid "{count} file"
+msgid_plural "{count} files"
+msgstr[0] "{count} berkas"
+
+msgid "A long message "
+"split over lines"
+msgstr "Pesan panjang "
+"yang terbagi beberapa baris"
+
+msgid "Escaped \"quotes\" and\ta tab"
+msgstr "Kutip \"lolos\" dan\ttab"
+
+#, fuzzy
+msgid "Draft greeting"
+msgstr "Salam draf"
+
+msgid "Not translated yet"
+msgstr ""
+
+#~ msgid "Old greeting"
+#~ msgstr "Salam lama"

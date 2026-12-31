@@ -1,6 +1,7 @@
 Package {
     name: "bloodstack_i18n"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodstack_i18n.main"
     caps: [.Stdio]
+    test_caps: [.Fs]
 }

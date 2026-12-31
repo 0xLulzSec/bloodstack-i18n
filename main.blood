@@ -22,6 +22,12 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("${format_date_long("id-ID", 2026, 1, 5)}\n")?
     std.sys.Stdio.write_out("${format_date_long("en-US", 2026, 1, 5)}\n")?
     std.sys.Stdio.write_out("${format_unix_datetime("id-ID", 0)}\n")?
+    // Gettext: PO text in, context and plural lookups out.
+    let po = "msgid \"\"\nmsgstr \"Language: id\\nPlural-Forms: nplurals=1; plural=0;\\n\"\n\nmsgctxt \"menu\"\nmsgid \"File\"\nmsgstr \"Berkas\"\n\nmsgid \"{count} file\"\nmsgid_plural \"{count} files\"\nmsgstr[0] \"{count} berkas\"\n"
+    let gt = t.add_po("id-ID", po)
+    if gt is .Err(msg) { std.sys.Stdio.write_out("catalog error: ${msg}\n")? }
+    std.sys.Stdio.write_out("${t.pgettext("id-ID", "menu", "File")}\n")?
+    std.sys.Stdio.write_out("${t.ngettext("id-ID", "{count} file", "{count} files", 3)}\n")?
     let available = Vec.new<str>()
     available.push("en-US")
     available.push("id-ID")
