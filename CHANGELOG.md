@@ -5,6 +5,38 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Accept-Language negotiation treats `q=0` as an explicit rejection:
+  a covered locale is never selected through a broader range, `*`,
+  or the default; the most specific covering range decides, a
+  rejected default yields the first non-rejected available locale,
+  and full rejection returns `""`. Malformed qvalues are skipped
+  instead of reading as weight 1, and related tags rank by
+  closeness, script subtags included.
+- Plural categories follow the CLDR cardinal rules for every
+  supported language, with test vectors per language: `fr`/`pt`
+  exact millions are `many`, `hr`/`sr`/`bs` end in `other`,
+  fractional counts are `many` in `cs`/`sk`/`lt` and `few` in
+  `ro`, and integer counts stay exact past 2^53.
+- Money formatting is decimal-exact: formatting runs on decimal
+  digits (2.675 USD renders `$2.68`), currency exponents cover
+  zero-decimal and three-decimal currencies via
+  `currency_exponent`, and `format_currency_decimal`,
+  `format_money_minor`, `parse_money_minor`, and
+  `format_number_decimal` keep amounts exact end to end, with
+  excess precision and overflow as explicit errors.
+- Time-zone conversion for 20 named zones with current
+  daylight-saving rules (`zoned_datetime`, `utc_offset_seconds`,
+  `time_zone_abbreviation`, `format_unix_datetime_zone`,
+  `unix_from_zoned`, `unix_from_zoned_fold`), applied from
+  2008-01-01 UTC through 9999; unknown zones, out-of-range
+  instants, spring-forward gaps, and fall-back overlaps are
+  explicit errors.
+
+- Library shape for registry listing (bloodbank): removed `entry` from the
+  library manifest, declared `caps: []` (smallest true set; see manifest),
+  moved the example program to the `examples/` workspace member, and pinned
+  the toolchain in `workspace.blood`.
+
 ## [0.2.0] - 2026-12-31
 
 ### Added

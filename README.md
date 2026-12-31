@@ -2,10 +2,10 @@
 
 Internationalization for **Blood Lang**, written in pure Blood: locale
 catalogs loaded from JSON or gettext PO/MO files, translation lookup
-with a fallback chain, plural rules, interpolation, and number, date,
-time, and currency formatting for `id-ID` and `en-US` (with generic
-rules for other locales). No FFI and no dependencies — one package,
-one binary.
+with a fallback chain, CLDR plural rules, interpolation, exact
+decimal money formatting, and number, date, time, and time-zone
+conversion for `id-ID` and `en-US` (with generic rules for other
+locales). No FFI and no dependencies — one package.
 
 ## Install
 
@@ -229,16 +229,23 @@ Categories are `zero`, `one`, `two`, `few`, `many`, and `other`:
 |---|---|
 | `id`, `ms`, `ja`, `zh`, `ko`, `th`, `vi`, `lo`, `km`, `my` | `other` for every count |
 | `en` and the generic rule | `one` for exactly 1, else `other` |
-| `fr`, `pt` | `one` below 2, else `other` |
-| `ru`, `uk`, `be`, `hr`, `sr`, `bs`, `pl` | `one` / `few` / `many` by last digits |
-| `cs`, `sk`, `ro`, `lt`, `lv` | `one` / `few` (and `zero` for `lv`) |
+| `fr`, `pt` | `one` below 2, `many` for exact millions, else `other` |
+| `ru`, `uk`, `be`, `pl` | `one` / `few` / `many` by last digits |
+| `hr`, `sr`, `bs` | `one` / `few` by last digits, else `other` |
+| `cs`, `sk` | `one` / `few`; fractional counts are `many` |
+| `ro` | `one` / `few` (fractional counts are `few`) / `other` |
+| `lt` | `one` / `few` by last digits; fractional counts are `many` |
+| `lv` | `zero` / `one` by last digits, else `other` |
 | `ar` | `zero` / `one` / `two` / `few` / `many` / `other` |
 | `ga`, `cy` | `one` / `two` / `few` / `many` (and `zero` for `cy`) |
 
 Indonesian therefore needs only the `other` form, while English needs
-`one` and `other`. Fractional counts use `other`, except `fr`/`pt`
-below 2. Ask directly with `plural_category(locale, count)` or
-`plural_category_f(locale, value)`.
+`one` and `other`. The rules follow the CLDR cardinal rules for every
+language in the table, fractional counts included, and the test suite
+carries vectors for each one. `plural_category(locale, count)` reads
+its integer count exactly, with no float in between, so counts past
+2^53 keep their true last digits; `plural_category_f(locale, value)`
+takes a float count. Negative counts read by absolute value.
 
 ## Number, percent, and currency formatting
 
@@ -253,13 +260,43 @@ below 2. Ask directly with `plural_category(locale, count)` or
 (0–10). Other locales with dotted grouping (`de`, `es`, `it`, `pt`,
 `nl`, `da`, `tr`, `vi`) or spaced grouping (`fr`, `ru`, `pl`, `cs`)
 follow the same pattern; anything else uses the `en-US` separators.
+Formatting runs on decimal digits, never binary float arithmetic, so
+a float formats as the decimal it spells: `2.675` at two places is
+`2.68`, not `2.67`. NaN and infinities spell out as `NaN`, `inf`, and
+`-inf`. `format_number_decimal(locale, amount, decimals)` takes the
+amount as decimal text instead and keeps every digit of amounts of
+any length, returning `Result<str, str>` for malformed input.
 
-Currency symbols and default decimals are built in for IDR (`Rp`, 0),
-USD (`$`), EUR (`€`), GBP (`£`), JPY (`¥`, 0), KRW (`₩`, 0), SGD
-(`S$`), AUD (`A$`), MYR (`RM`), THB (`฿`), CNY (`¥`), and INR (`₹`).
-An unknown code renders as `CODE amount`. The amount itself always
-follows the locale's separators, negatives put the sign first
-(`-$1,234.50`), and `format_currency_decimals` overrides the decimals.
+Currency formatting uses each currency's exponent — the number of
+fraction digits it is formatted with. IDR, JPY, KRW, VND, HUF, and
+the other zero-decimal currencies use 0; BHD, JOD, KWD, LYD, OMR, and
+TND use 3; USD, EUR, and every other code use 2. Ask directly with
+`currency_exponent(code)`. Symbols are built in for IDR (`Rp`), USD
+(`$`), EUR (`€`), GBP (`£`), JPY (`¥`), KRW (`₩`), SGD (`S$`), AUD
+(`A$`), MYR (`RM`), THB (`฿`), CNY (`¥`), INR (`₹`), VND (`₫`), PHP
+(`₱`), HKD (`HK$`), NZD (`NZ$`), and BRL (`R$`); a code without a
+built-in symbol renders as `CODE amount`, so KWD renders
+`KWD 1.234`. The amount itself always follows the locale's
+separators, negatives put the sign first (`-$1,234.50`), and
+`format_currency_decimals` overrides the decimals.
+
+Money that must never pass through a float has exact entry points:
+
+```blood
+format_currency_decimal("en-US", "2.675", "USD")   // .Ok("$2.68")
+format_currency_decimal("en-US", "1.2345", "KWD")  // .Ok("KWD 1.235")
+format_money_minor("en-US", 2675, "USD")           // $26.75
+format_money_minor("en-US", 5, "KWD")              // KWD 0.005
+parse_money_minor("26.75", "USD")                  // .Ok(2675)
+parse_money_minor("1.005", "USD")                  // .Err: excess precision
+```
+
+`format_currency_decimal` rounds half away from zero at the currency
+exponent; `format_money_minor` renders integer minor units with no
+rounding at all, across the full `i64` range; `parse_money_minor`
+converts decimal text back to minor units and rejects amounts with
+more precision than the exponent holds, and amounts outside the
+`i64` minor-unit range, instead of rounding them silently.
 
 ## Date and time formatting
 
@@ -287,11 +324,59 @@ format_unix_datetime("en-US", 0)  // Thursday, January 1, 1970 12:00:00 AM
 format_unix_datetime("id-ID", 0)  // Kamis, 1 Januari 1970 00.00.00
 ```
 
+### Time zones
+
+Named-zone conversion applies the daylight-saving rules currently in
+force for each supported zone: `UTC`, `Asia/Jakarta` (WIB),
+`Asia/Makassar` (WITA), `Asia/Jayapura` (WIT), `Asia/Bangkok`,
+`Asia/Singapore`, `Asia/Shanghai`, `Asia/Tokyo`, `Asia/Kolkata`
+(UTC+5:30), `Asia/Dubai`, `Europe/London` (GMT/BST), `Europe/Paris`
+and `Europe/Berlin` (CET/CEST), `America/New_York` and
+`America/Toronto` (EST/EDT), `America/Chicago` (CST/CDT),
+`America/Denver` (MST/MDT), `America/Los_Angeles` (PST/PDT),
+`Australia/Sydney` (AEST/AEDT), and `Pacific/Auckland` (NZST/NZDT).
+`supported_time_zones()` lists them.
+
+```blood
+utc_offset_seconds("America/New_York", 1721044800)       // .Ok(-14400), EDT
+time_zone_abbreviation("Asia/Jakarta", 1721044800)       // .Ok("WIB")
+format_unix_datetime_zone("id-ID", 1721044800, "Asia/Jakarta")
+// .Ok("Senin, 15 Juli 2024 19.00.00 WIB")
+zoned_datetime("Europe/London", 1721044800)              // wall-clock fields
+unix_from_zoned("Asia/Jakarta", 2024, 7, 15, 19, 0, 0)   // .Ok(1721044800)
+```
+
+`zoned_datetime(zone, seconds)` returns the wall-clock fields plus
+`offset_seconds`, `abbreviation`, and `is_dst`;
+`format_unix_date_zone` and `format_unix_datetime_zone` render them
+in a locale. `unix_from_zoned(zone, year, month, day, hour, minute,
+second)` converts wall-clock time back. Rules apply from
+2008-01-01 UTC through 9999, the span where every rule above holds
+as written. Outside that span, an unknown zone name, an invalid
+date, a wall time in the spring-forward gap, and a wall time in the
+fall-back overlap are all explicit `Result.Err` values — never a
+silent shift. `unix_from_zoned_fold(..., second_occurrence)` resolves
+an overlap by choosing its first (daylight-time) or second
+(standard-time) occurrence; a gap stays an error in both.
+
 ## Locale negotiation
 
 Pick the best loaded locale for a wish list or an `Accept-Language`
-header value. An exact tag wins, then a shared language, then the
-default; `q` weights are honored and `q=0` entries are skipped.
+header value. An exact tag wins, then the closest related tag (a
+bare-language catalog beats a sibling region, and `zh-Hant` prefers
+a Traditional catalog over a Simplified one), then the default.
+`q` weights are honored, with strict qvalue syntax (`0`, `0.125`,
+`1`, `1.000`); malformed entries are skipped, never read as weight 1.
+
+A `q=0` range is an explicit rejection, and a locale it covers is
+never selected — not through a broader positive range, not through
+`*`, and not as the default. The most specific covering range
+decides, so `en-US;q=0, en;q=0.8` rejects `en-US` yet accepts
+`en-GB`, while `id;q=0, id-ID;q=0.9` accepts `id-ID` and rejects
+every other `id` tag. When the default itself is rejected, the
+first available locale that is not rejected serves instead; when
+every candidate is rejected the result is `""`, so the caller can
+answer accordingly rather than serve a refused language.
 
 ```blood
 let available = Vec.new<str>()
@@ -337,19 +422,24 @@ gettext fixtures live in `fixtures/`.
   languages use the generic one/other rule. Date and time names are
   English and Indonesian only, number grouping is the generic
   3-digit pattern (no `en-IN` lakh grouping), and currency symbols
-  cover the codes listed above.
+  cover the codes listed above (other codes render as `CODE amount`
+  with their exponent applied).
+- Time-zone rules cover the zones listed above, with the rules
+  currently in force applied from 2008-01-01 UTC through 9999;
+  earlier instants are an explicit error rather than a guess at
+  historical rules, and zones beyond the list are not resolved.
 - `catalog.to_mo()` writes no hash table (readers do not need one)
   and `catalog.to_po()` writes one-line strings without wrapping.
-- Locale negotiation matches on language when no exact tag matches;
-  script subtags (`zh-Hant` vs `zh-Hans`) are not distinguished
-  beyond exact-tag matching.
+- Locale negotiation ranks related tags by closeness, script
+  subtags included, but it does not infer likely subtags: a bare
+  `zh` wish takes the first available `zh` catalog in list order.
 
 ## Development
 
 ```bash
 blood check
-blood test    # 44 tests
-blood run     # example program
+blood test
+cd examples && blood run     # example program
 ```
 
 Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the

@@ -248,3 +248,450 @@ test "locale negotiation" {
     assert negotiate_accept_language("id;q=0, en;q=0.5", available, "id-ID") == "en-US"
     assert negotiate_accept_language("", available, "en-US") == "en-US"
 }
+
+fn two_locales() -> Vec<str> {
+    let available = Vec.new<str>()
+    available.push("en-US")
+    available.push("id-ID")
+    available
+}
+
+test "accept-language q=0 rejection is never selected" {
+    let available = two_locales()
+    // The default itself is rejected: the other locale serves.
+    assert negotiate_accept_language("en;q=0", available, "en-US") == "id-ID"
+    assert negotiate_accept_language("en-US;q=0", available, "en-US") == "id-ID"
+    // Everything rejected: no acceptable locale, spelled "".
+    assert negotiate_accept_language("en;q=0, id;q=0", available, "en-US") == ""
+    assert negotiate_accept_language("*;q=0", available, "en-US") == ""
+    assert negotiate_accept_language("en;q=0", Vec.new<str>(), "en-US") == ""
+    // A wildcard never resurrects a rejected locale, and a
+    // specific positive range beats a rejecting wildcard.
+    assert negotiate_accept_language("en;q=0, *;q=0.5", available, "en-US") == "id-ID"
+    assert negotiate_accept_language("*;q=0, id;q=0.5", available, "en-US") == "id-ID"
+    assert negotiate_accept_language("*", available, "en-US") == "en-US"
+    // A duplicate q=0 beats a duplicate positive weight.
+    assert negotiate_accept_language("en;q=0.9, en;q=0, id;q=0.5", available, "en-US") == "id-ID"
+    assert negotiate_accept_language("en;q=0.9;q=0, id;q=0.5", available, "en-US") == "id-ID"
+    // Case and spacing around the weight are accepted.
+    assert negotiate_accept_language("EN-US ; Q = 0 , id ; q=0.5", available, "en-US") == "id-ID"
+    assert negotiate_accept_language("id;q=0.000, en;q=0.001", available, "id-ID") == "en-US"
+}
+
+test "accept-language rejection specificity" {
+    let available = Vec.new<str>()
+    available.push("en-US")
+    available.push("en-GB")
+    available.push("id-ID")
+    // Rejecting en-US alone still allows en-GB through "en".
+    assert negotiate_accept_language("en-US;q=0, en;q=0.8", available, "id-ID") == "en-GB"
+    // Rejecting "en" rejects both English tags.
+    assert negotiate_accept_language("en;q=0, en-GB;q=0.8, id;q=0.5", available, "en-US") == "en-GB"
+    let id_tags = Vec.new<str>()
+    id_tags.push("id-MY")
+    id_tags.push("id-ID")
+    id_tags.push("en-US")
+    // A specific positive range overrides a broad rejection for
+    // that tag only; the sibling tag stays rejected.
+    assert negotiate_accept_language("id;q=0, id-ID;q=0.9", id_tags, "en-US") == "id-ID"
+    assert negotiate_accept_language("id;q=0, id-ID;q=0", id_tags, "en-US") == "en-US"
+    // Script subtags: rejecting Simplified still allows Traditional.
+    let zh_tags = Vec.new<str>()
+    zh_tags.push("zh-Hans-CN")
+    zh_tags.push("zh-Hant-TW")
+    assert negotiate_accept_language("zh-Hant;q=0.9", zh_tags, "en-US") == "zh-Hant-TW"
+    assert negotiate_accept_language("zh-Hans;q=0, zh;q=0.5", zh_tags, "en-US") == "zh-Hant-TW"
+    // A bare-language catalog beats a sibling region for a wish.
+    let en_tags = Vec.new<str>()
+    en_tags.push("en-US")
+    en_tags.push("en")
+    assert negotiate_accept_language("en-GB;q=0.9", en_tags, "id-ID") == "en"
+}
+
+test "accept-language malformed entries are skipped" {
+    let available = two_locales()
+    assert negotiate_accept_language("en;q=abc, id;q=0.5", available, "en-US") == "id-ID"
+    assert negotiate_accept_language("en;q=2, id;q=0.5", available, "en-US") == "id-ID"
+    assert negotiate_accept_language("en;q=1.001, id;q=0.5", available, "en-US") == "id-ID"
+    assert negotiate_accept_language("en;q=0.1234, id;q=0.5", available, "en-US") == "id-ID"
+    assert negotiate_accept_language("en;q=.5, id;q=0.5", available, "en-US") == "id-ID"
+    assert negotiate_accept_language("!!;q=0.9, id;q=0.5", available, "en-US") == "id-ID"
+    assert negotiate_accept_language("en;q=1.000, id;q=0.5", available, "id-ID") == "en-US"
+}
+
+test "cldr plural vectors other-only and generic" {
+    for lang in ["id", "ms", "ja", "zh", "ko", "th", "vi", "lo", "km", "my"] {
+        assert plural_category(lang, 0) == "other"
+        assert plural_category(lang, 1) == "other"
+        assert plural_category(lang, 2) == "other"
+        assert plural_category(lang, 100) == "other"
+        assert plural_category_f(lang, 1.5) == "other"
+    }
+    for lang in ["en", "de", "nl", "sv"] {
+        assert plural_category(lang, 0) == "other"
+        assert plural_category(lang, 1) == "one"
+        assert plural_category(lang, 2) == "other"
+        assert plural_category(lang, 21) == "other"
+        assert plural_category_f(lang, 1.5) == "other"
+    }
+    assert plural_category("en", -1) == "one"
+    assert plural_category("en-US", 1) == "one"
+}
+
+test "cldr plural vectors fr and pt" {
+    for lang in ["fr", "pt"] {
+        assert plural_category(lang, 0) == "one"
+        assert plural_category(lang, 1) == "one"
+        assert plural_category_f(lang, 0.5) == "one"
+        assert plural_category_f(lang, 1.5) == "one"
+        assert plural_category(lang, 2) == "other"
+        assert plural_category(lang, 100) == "other"
+        assert plural_category(lang, 1000000) == "many"
+        assert plural_category(lang, 2000000) == "many"
+        assert plural_category(lang, 1500000) == "other"
+        assert plural_category_f(lang, 1000000.0) == "many"
+    }
+}
+
+test "cldr plural vectors slavic" {
+    for lang in ["ru", "uk", "be"] {
+        assert plural_category(lang, 0) == "many"
+        assert plural_category(lang, 1) == "one"
+        assert plural_category(lang, 2) == "few"
+        assert plural_category(lang, 4) == "few"
+        assert plural_category(lang, 5) == "many"
+        assert plural_category(lang, 11) == "many"
+        assert plural_category(lang, 12) == "many"
+        assert plural_category(lang, 21) == "one"
+        assert plural_category(lang, 22) == "few"
+        assert plural_category(lang, 25) == "many"
+        assert plural_category(lang, 101) == "one"
+        assert plural_category(lang, 111) == "many"
+        assert plural_category(lang, 112) == "many"
+        assert plural_category(lang, 122) == "few"
+        assert plural_category_f(lang, 1.5) == "other"
+    }
+    // hr/sr/bs share the digit rules but end in "other".
+    for lang in ["hr", "sr", "bs"] {
+        assert plural_category(lang, 0) == "other"
+        assert plural_category(lang, 1) == "one"
+        assert plural_category(lang, 3) == "few"
+        assert plural_category(lang, 5) == "other"
+        assert plural_category(lang, 11) == "other"
+        assert plural_category(lang, 21) == "one"
+        assert plural_category(lang, 111) == "other"
+        assert plural_category_f(lang, 2.5) == "other"
+    }
+    assert plural_category("pl", 0) == "many"
+    assert plural_category("pl", 1) == "one"
+    assert plural_category("pl", 2) == "few"
+    assert plural_category("pl", 5) == "many"
+    assert plural_category("pl", 12) == "many"
+    assert plural_category("pl", 21) == "many"
+    assert plural_category("pl", 22) == "few"
+    assert plural_category("pl", 101) == "many"
+    assert plural_category("pl", 102) == "few"
+    assert plural_category_f("pl", 1.5) == "other"
+}
+
+test "cldr plural vectors cs sk ro lt lv" {
+    for lang in ["cs", "sk"] {
+        assert plural_category(lang, 0) == "other"
+        assert plural_category(lang, 1) == "one"
+        assert plural_category(lang, 2) == "few"
+        assert plural_category(lang, 4) == "few"
+        assert plural_category(lang, 5) == "other"
+        assert plural_category_f(lang, 0.5) == "many"
+        assert plural_category_f(lang, 1.5) == "many"
+    }
+    assert plural_category("ro", 0) == "few"
+    assert plural_category("ro", 1) == "one"
+    assert plural_category("ro", 2) == "few"
+    assert plural_category("ro", 19) == "few"
+    assert plural_category("ro", 20) == "other"
+    assert plural_category("ro", 101) == "few"
+    assert plural_category("ro", 111) == "few"
+    assert plural_category("ro", 122) == "other"
+    assert plural_category_f("ro", 1.5) == "few"
+    assert plural_category("lt", 0) == "other"
+    assert plural_category("lt", 1) == "one"
+    assert plural_category("lt", 2) == "few"
+    assert plural_category("lt", 9) == "few"
+    assert plural_category("lt", 10) == "other"
+    assert plural_category("lt", 11) == "other"
+    assert plural_category("lt", 21) == "one"
+    assert plural_category("lt", 101) == "one"
+    assert plural_category("lt", 111) == "other"
+    assert plural_category_f("lt", 0.5) == "many"
+    assert plural_category("lv", 0) == "zero"
+    assert plural_category("lv", 1) == "one"
+    assert plural_category("lv", 2) == "other"
+    assert plural_category("lv", 10) == "zero"
+    assert plural_category("lv", 11) == "zero"
+    assert plural_category("lv", 19) == "zero"
+    assert plural_category("lv", 21) == "one"
+    assert plural_category("lv", 101) == "one"
+    assert plural_category("lv", 111) == "zero"
+    assert plural_category_f("lv", 1.5) == "other"
+}
+
+test "cldr plural vectors ar ga cy" {
+    assert plural_category("ar", 0) == "zero"
+    assert plural_category("ar", 1) == "one"
+    assert plural_category("ar", 2) == "two"
+    assert plural_category("ar", 3) == "few"
+    assert plural_category("ar", 10) == "few"
+    assert plural_category("ar", 11) == "many"
+    assert plural_category("ar", 99) == "many"
+    assert plural_category("ar", 100) == "other"
+    assert plural_category("ar", 102) == "other"
+    assert plural_category("ar", 103) == "few"
+    assert plural_category("ar", 111) == "many"
+    assert plural_category_f("ar", 0.5) == "other"
+    assert plural_category("ga", 0) == "other"
+    assert plural_category("ga", 1) == "one"
+    assert plural_category("ga", 2) == "two"
+    assert plural_category("ga", 3) == "few"
+    assert plural_category("ga", 6) == "few"
+    assert plural_category("ga", 7) == "many"
+    assert plural_category("ga", 10) == "many"
+    assert plural_category("ga", 11) == "other"
+    assert plural_category_f("ga", 1.5) == "other"
+    assert plural_category("cy", 0) == "zero"
+    assert plural_category("cy", 1) == "one"
+    assert plural_category("cy", 2) == "two"
+    assert plural_category("cy", 3) == "few"
+    assert plural_category("cy", 4) == "other"
+    assert plural_category("cy", 6) == "many"
+    assert plural_category("cy", 7) == "other"
+    assert plural_category_f("cy", 0.5) == "other"
+}
+
+test "plural counts past float precision stay exact" {
+    // 10000000000000001 rounds to ...000 as a float; the integer
+    // entry point must still see the final 1.
+    assert plural_category("ru", 10000000000000001) == "one"
+    assert plural_category("ru", 10000000000000002) == "few"
+    assert plural_category("ru", -10000000000000001) == "one"
+    assert plural_category_f("ru", 10000000000000000.0) == "many"
+}
+
+test "money decimal exactness" {
+    // The classic float traps, through both entry points.
+    assert format_currency("en-US", 2.675, "USD") == "$2.68"
+    assert format_currency("en-US", 1.005, "USD") == "$1.01"
+    assert format_currency("en-US", -2.675, "USD") == "-$2.68"
+    assert format_currency_decimal("en-US", "2.675", "USD") is .Ok("$2.68")
+    assert format_currency_decimal("en-US", "999.995", "USD") is .Ok("$1,000.00")
+    assert format_currency_decimal("en-US", "0.004", "USD") is .Ok("$0.00")
+    assert format_currency_decimal("en-US", "-0.004", "USD") is .Ok("$0.00")
+    assert format_currency_decimal("en-US", "-0.005", "USD") is .Ok("-$0.01")
+    // Every digit of a long amount survives.
+    assert format_currency_decimal("en-US", "12345678901234567890.125", "USD") is
+        .Ok("$12,345,678,901,234,567,890.13")
+    assert format_currency_decimal("id-ID", "1234500.5", "IDR") is .Ok("Rp1.234.501")
+    assert format_number_decimal("en-US", "2.675", 2) is .Ok("2.68")
+    assert format_number_decimal("id-ID", "1234.565", 2) is .Ok("1.234,57")
+    assert format_number_decimal("en-US", ".5", 0) is .Ok("1")
+    assert format_number_decimal("en-US", "1e3", 2) is .Ok("1,000.00")
+    assert format_number_decimal("en-US", "5e-3", 2) is .Ok("0.01")
+    assert format_number_decimal("en-US", " 12.30 ", 2) is .Ok("12.30")
+    assert format_percent("en-US", 0.01005, 2) == "1.01%"
+    assert format_number("en-US", 10000000000000000.0, 2) ==
+        "10,000,000,000,000,000.00"
+}
+
+test "money decimal input errors" {
+    assert format_currency_decimal("en-US", "", "USD") is .Err(_)
+    assert format_currency_decimal("en-US", "abc", "USD") is .Err(_)
+    assert format_currency_decimal("en-US", "1,234.00", "USD") is .Err(_)
+    assert format_currency_decimal("en-US", "1.2.3", "USD") is .Err(_)
+    assert format_currency_decimal("en-US", "--1", "USD") is .Err(_)
+    assert format_currency_decimal("en-US", "NaN", "USD") is .Err(_)
+    assert format_currency_decimal("en-US", "1e", "USD") is .Err(_)
+    assert format_currency_decimal("en-US", "1.00", "US") is .Err(_)
+    assert format_currency_decimal("en-US", "1.00", "US1") is .Err(_)
+    assert format_number_decimal("en-US", "1.00", 101) is .Err(_)
+}
+
+test "currency exponents" {
+    assert currency_exponent("USD") == 2
+    assert currency_exponent("EUR") == 2
+    assert currency_exponent("IDR") == 0
+    assert currency_exponent("JPY") == 0
+    assert currency_exponent("KRW") == 0
+    assert currency_exponent("VND") == 0
+    assert currency_exponent("HUF") == 0
+    assert currency_exponent("KWD") == 3
+    assert currency_exponent("BHD") == 3
+    assert currency_exponent("OMR") == 3
+    assert currency_exponent("TND") == 3
+    assert currency_exponent("XYZ") == 2
+    assert currency_exponent("kwd") == 3
+    // Three-place and zero-place formatting.
+    assert format_currency_decimal("en-US", "1.2345", "KWD") is .Ok("KWD 1.235")
+    assert format_currency_decimal("en-US", "1.2344", "KWD") is .Ok("KWD 1.234")
+    assert format_currency("en-US", 1234.5, "JPY") == "¥1,235"
+    assert format_currency("en-US", 1234.567, "KWD") == "KWD 1,234.567"
+    assert format_currency("en-US", 1234.5, "VND") == "₫1,235"
+}
+
+test "money minor units exact" {
+    assert format_money_minor("en-US", 2675, "USD") == "$26.75"
+    assert format_money_minor("en-US", -5, "USD") == "-$0.05"
+    assert format_money_minor("en-US", 0, "USD") == "$0.00"
+    assert format_money_minor("en-US", 1234, "KWD") == "KWD 1.234"
+    assert format_money_minor("en-US", 5, "KWD") == "KWD 0.005"
+    assert format_money_minor("en-US", 1234, "JPY") == "¥1,234"
+    assert format_money_minor("id-ID", 1234500, "IDR") == "Rp1.234.500"
+    assert format_money_minor("en-US", -9223372036854775807 - 1, "USD") ==
+        "-$92,233,720,368,547,758.08"
+    assert parse_money_minor("26.75", "USD") is .Ok(2675)
+    assert parse_money_minor("-0.05", "USD") is .Ok(-5)
+    assert parse_money_minor("1.230", "USD") is .Ok(123)
+    assert parse_money_minor("1.234", "KWD") is .Ok(1234)
+    assert parse_money_minor("100", "JPY") is .Ok(100)
+    assert parse_money_minor("100.0", "JPY") is .Ok(100)
+    assert parse_money_minor("1.2e1", "USD") is .Ok(1200)
+    let parsed_min = parse_money_minor("-92233720368547758.08", "USD")
+    assert parsed_min is .Ok(_)
+    let min_value = match parsed_min { .Ok(v) => v, .Err(_) => 0 }
+    assert min_value == -9223372036854775807 - 1
+    // Excess precision and overflow are errors, never silent.
+    assert parse_money_minor("1.005", "USD") is .Err(_)
+    assert parse_money_minor("100.5", "JPY") is .Err(_)
+    assert parse_money_minor("92233720368547758.08", "USD") is .Err(_)
+    assert parse_money_minor("99999999999999999999", "USD") is .Err(_)
+    assert parse_money_minor("1.00", "US") is .Err(_)
+}
+
+test "number formatting non-finite values" {
+    let zero: f64 = 0.0
+    let one: f64 = 1.0
+    assert format_number("en-US", zero / zero, 2) == "NaN"
+    assert format_number("en-US", one / zero, 2) == "inf"
+    assert format_number("en-US", -1.0 / zero, 2) == "-inf"
+    assert format_currency("en-US", one / zero, "USD") == "$$inf"
+    assert format_percent("en-US", zero / zero, 1) == "NaN%"
+}
+
+test "time zone offsets fixed and seasonal" {
+    // 2024-01-15T12:00:00Z and 2024-07-15T12:00:00Z.
+    let jan: i64 = 1705320000
+    let jul: i64 = 1721044800
+    assert utc_offset_seconds("Asia/Jakarta", jan) is .Ok(25200)
+    assert utc_offset_seconds("Asia/Jakarta", jul) is .Ok(25200)
+    assert utc_offset_seconds("Asia/Makassar", jul) is .Ok(28800)
+    assert utc_offset_seconds("Asia/Jayapura", jul) is .Ok(32400)
+    assert utc_offset_seconds("Asia/Kolkata", jul) is .Ok(19800)
+    assert utc_offset_seconds("Asia/Tokyo", jul) is .Ok(32400)
+    assert utc_offset_seconds("UTC", jul) is .Ok(0)
+    assert utc_offset_seconds("America/New_York", jan) is .Ok(-18000)
+    assert utc_offset_seconds("America/New_York", jul) is .Ok(-14400)
+    assert utc_offset_seconds("America/Chicago", jul) is .Ok(-18000)
+    assert utc_offset_seconds("America/Denver", jan) is .Ok(-25200)
+    assert utc_offset_seconds("America/Los_Angeles", jan) is .Ok(-28800)
+    assert utc_offset_seconds("America/Los_Angeles", jul) is .Ok(-25200)
+    assert utc_offset_seconds("Europe/London", jan) is .Ok(0)
+    assert utc_offset_seconds("Europe/London", jul) is .Ok(3600)
+    assert utc_offset_seconds("Europe/Paris", jan) is .Ok(3600)
+    assert utc_offset_seconds("Europe/Paris", jul) is .Ok(7200)
+    assert utc_offset_seconds("Europe/Berlin", jul) is .Ok(7200)
+    // Southern hemisphere: daylight time in January.
+    assert utc_offset_seconds("Australia/Sydney", jan) is .Ok(39600)
+    assert utc_offset_seconds("Australia/Sydney", jul) is .Ok(36000)
+    assert utc_offset_seconds("Pacific/Auckland", jan) is .Ok(46800)
+    assert utc_offset_seconds("Pacific/Auckland", jul) is .Ok(43200)
+    assert time_zone_abbreviation("America/New_York", jan) is .Ok("EST")
+    assert time_zone_abbreviation("America/New_York", jul) is .Ok("EDT")
+    assert time_zone_abbreviation("Asia/Jakarta", jul) is .Ok("WIB")
+    assert supported_time_zones().len() == 20
+    assert supported_time_zones().contains("Asia/Jakarta")
+}
+
+test "time zone dst transition boundaries" {
+    // New York springs forward 2024-03-10T07:00:00Z, falls back
+    // 2024-11-03T06:00:00Z.
+    assert utc_offset_seconds("America/New_York", 1710053999) is .Ok(-18000)
+    assert utc_offset_seconds("America/New_York", 1710054000) is .Ok(-14400)
+    assert utc_offset_seconds("America/New_York", 1730613599) is .Ok(-14400)
+    assert utc_offset_seconds("America/New_York", 1730613600) is .Ok(-18000)
+    // London and Paris switch at 01:00 UTC on the last Sundays of
+    // March and October 2024.
+    assert utc_offset_seconds("Europe/London", 1711846799) is .Ok(0)
+    assert utc_offset_seconds("Europe/London", 1711846800) is .Ok(3600)
+    assert utc_offset_seconds("Europe/London", 1729990799) is .Ok(3600)
+    assert utc_offset_seconds("Europe/London", 1729990800) is .Ok(0)
+    assert utc_offset_seconds("Europe/Paris", 1711846800) is .Ok(7200)
+    assert utc_offset_seconds("Europe/Paris", 1729990800) is .Ok(3600)
+    // Sydney: forward 2024-10-05T16:00:00Z, back 2024-04-06T16:00:00Z.
+    assert utc_offset_seconds("Australia/Sydney", 1728143999) is .Ok(36000)
+    assert utc_offset_seconds("Australia/Sydney", 1728144000) is .Ok(39600)
+    assert utc_offset_seconds("Australia/Sydney", 1712419199) is .Ok(39600)
+    assert utc_offset_seconds("Australia/Sydney", 1712419200) is .Ok(36000)
+    // Auckland: forward 2024-09-28T14:00:00Z, back 2024-04-06T14:00:00Z.
+    assert utc_offset_seconds("Pacific/Auckland", 1727531999) is .Ok(43200)
+    assert utc_offset_seconds("Pacific/Auckland", 1727532000) is .Ok(46800)
+    assert utc_offset_seconds("Pacific/Auckland", 1712411999) is .Ok(46800)
+    assert utc_offset_seconds("Pacific/Auckland", 1712412000) is .Ok(43200)
+}
+
+test "zoned datetime conversion and formatting" {
+    let jul: i64 = 1721044800
+    let jakarta = zoned_datetime("Asia/Jakarta", jul)
+    assert jakarta is .Ok(_)
+    let z = match jakarta {
+        .Ok(v) => v,
+        .Err(_) => ZonedDateTime { year: 0, month: 1, day: 1, weekday: 1, hour: 0, minute: 0, second: 0, offset_seconds: 0, abbreviation: "".clone(), is_dst: false },
+    }
+    assert z.year == 2024 && z.month == 7 && z.day == 15
+    assert z.hour == 19 && z.minute == 0 && z.weekday == 1
+    assert z.offset_seconds == 25200 && z.abbreviation == "WIB" && !z.is_dst
+    assert format_unix_datetime_zone("id-ID", jul, "Asia/Jakarta") is
+        .Ok("Senin, 15 Juli 2024 19.00.00 WIB")
+    assert format_unix_datetime_zone("en-US", jul, "America/New_York") is
+        .Ok("Monday, July 15, 2024 8:00:00 AM EDT")
+    assert format_unix_date_zone("en-US", jul, "Pacific/Auckland") is
+        .Ok("July 16, 2024")
+    // Round trip through every supported zone, both seasons.
+    for zone in supported_time_zones() {
+        for instant in [1705320000i64, 1721044800i64] {
+            let zoned = zoned_datetime(zone, instant)
+            assert zoned is .Ok(_)
+            let w = match zoned {
+                .Ok(v) => v,
+                .Err(_) => ZonedDateTime { year: 0, month: 1, day: 1, weekday: 1, hour: 0, minute: 0, second: 0, offset_seconds: 0, abbreviation: "".clone(), is_dst: false },
+            }
+            let back = unix_from_zoned(zone, w.year, w.month, w.day,
+                w.hour, w.minute, w.second)
+            assert back is .Ok(_)
+            let back_value = match back { .Ok(v) => v, .Err(_) => 0 }
+            assert back_value == instant
+        }
+    }
+}
+
+test "unix from zoned wall clock" {
+    assert unix_from_zoned("America/New_York", 2024, 7, 15, 8, 0, 0) is .Ok(1721044800)
+    assert unix_from_zoned("Asia/Jakarta", 2024, 7, 15, 19, 0, 0) is .Ok(1721044800)
+    assert unix_from_zoned("Europe/London", 2024, 7, 15, 13, 0, 0) is .Ok(1721044800)
+    assert unix_from_zoned("Australia/Sydney", 2024, 1, 15, 23, 0, 0) is .Ok(1705320000)
+    assert unix_from_zoned("Asia/Jakarta", 2024, 2, 29, 12, 0, 0) is .Ok(_)
+    // Spring-forward gaps never occur, in either entry point.
+    assert unix_from_zoned("America/New_York", 2024, 3, 10, 2, 30, 0) is .Err(_)
+    assert unix_from_zoned_fold("America/New_York", 2024, 3, 10, 2, 30, 0, false) is .Err(_)
+    assert unix_from_zoned("Europe/London", 2024, 3, 31, 1, 30, 0) is .Err(_)
+    assert unix_from_zoned("Australia/Sydney", 2024, 10, 6, 2, 30, 0) is .Err(_)
+    // Fall-back overlap: strict call errors, fold picks a side.
+    assert unix_from_zoned("America/New_York", 2024, 11, 3, 1, 30, 0) is .Err(_)
+    assert unix_from_zoned_fold("America/New_York", 2024, 11, 3, 1, 30, 0, false) is .Ok(1730611800)
+    assert unix_from_zoned_fold("America/New_York", 2024, 11, 3, 1, 30, 0, true) is .Ok(1730615400)
+    // Invalid fields and unknown zones are errors.
+    assert unix_from_zoned("Asia/Jakarta", 2023, 2, 29, 12, 0, 0) is .Err(_)
+    assert unix_from_zoned("Asia/Jakarta", 2024, 1, 15, 24, 0, 0) is .Err(_)
+    assert unix_from_zoned("Asia/Jakarta", 2024, 1, 15, 12, 0, 60) is .Err(_)
+    assert unix_from_zoned("Mars/Olympus", 2024, 1, 15, 12, 0, 0) is .Err(_)
+    assert utc_offset_seconds("Mars/Olympus", 1721044800) is .Err(_)
+    assert zoned_datetime("Asia/Jakarta", 0) is .Err(_)
+    assert format_unix_datetime_zone("en-US", 1721044800, "Nowhere") is .Err(_)
+}
