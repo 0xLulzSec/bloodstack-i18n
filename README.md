@@ -10,7 +10,7 @@ one binary.
 ## Install
 
 ```bash
-blood pkg add bloodstack_i18n
+blood pkg add github:0xLulzSec/bloodstack-i18n@v0.2.0 --name bloodstack_i18n
 ```
 
 Or vendor the package and add it as a path dependency in `package.blood`.
