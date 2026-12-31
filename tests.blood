@@ -320,7 +320,7 @@ test "accept-language malformed entries are skipped" {
 }
 
 test "cldr plural vectors other-only and generic" {
-    for lang in ["id", "ms", "ja", "zh", "ko", "th", "vi", "lo", "km", "my"] {
+    for lang in ["id", "ms", "ja", "zh", "ko", "th", "lo", "km", "my"] {
         assert plural_category(lang, 0) == "other"
         assert plural_category(lang, 1) == "other"
         assert plural_category(lang, 2) == "other"
@@ -694,4 +694,373 @@ test "unix from zoned wall clock" {
     assert utc_offset_seconds("Mars/Olympus", 1721044800) is .Err(_)
     assert zoned_datetime("Asia/Jakarta", 0) is .Err(_)
     assert format_unix_datetime_zone("en-US", 1721044800, "Nowhere") is .Err(_)
+}
+
+test "cldr plural f operand hr sr bs lv" {
+    for lang in ["hr", "sr", "bs"] {
+        assert plural_category_f(lang, 0.1) == "one"
+        assert plural_category_f(lang, 1.1) == "one"
+        assert plural_category_f(lang, 1.2) == "few"
+        assert plural_category_f(lang, 2.2) == "few"
+        assert plural_category_f(lang, 1.11) == "other"
+        assert plural_category_f(lang, 1.12) == "other"
+        assert plural_category_f(lang, 1.21) == "one"
+        assert plural_category_f(lang, 1.22) == "few"
+        assert plural_category_f(lang, -1.1) == "one"
+        assert plural_category(lang, 5) == "other"
+    }
+    assert plural_category_f("lv", 0.1) == "one"
+    assert plural_category_f("lv", 1.1) == "one"
+    assert plural_category_f("lv", 1.11) == "zero"
+    assert plural_category_f("lv", 2.11) == "zero"
+    assert plural_category_f("lv", 0.12) == "zero"
+    assert plural_category_f("lv", 1.21) == "one"
+    assert plural_category_f("lv", 1.5) == "other"
+    assert plural_category_f("lv", 10.5) == "other"
+}
+
+test "cldr plural decimal representation" {
+    assert plural_category_decimal("en", "1") is .Ok("one")
+    assert plural_category_decimal("en", "1.0") is .Ok("other")
+    assert plural_category_decimal("en", "1.00") is .Ok("other")
+    assert plural_category_decimal("cs", "1.0") is .Ok("many")
+    assert plural_category_decimal("cs", "0.0") is .Ok("many")
+    assert plural_category_decimal("ro", "1.0") is .Ok("few")
+    assert plural_category_decimal("ro", "20.0") is .Ok("few")
+    assert plural_category_decimal("lt", "1.0") is .Ok("one")
+    assert plural_category_decimal("lt", "1.10") is .Ok("many")
+    assert plural_category_decimal("ru", "1.0") is .Ok("other")
+    assert plural_category_decimal("be", "1.0") is .Ok("one")
+    assert plural_category_decimal("be", "2.0") is .Ok("few")
+    assert plural_category_decimal("lv", "0.11") is .Ok("zero")
+    assert plural_category_decimal("lv", "0.110") is .Ok("other")
+    assert plural_category_decimal("lv", "0.21") is .Ok("one")
+    assert plural_category_decimal("sr", "1.0") is .Ok("other")
+    assert plural_category_decimal("fr", "1000000") is .Ok("many")
+    assert plural_category_decimal("fr", "1000000.0") is .Ok("other")
+    assert plural_category_decimal("en", "bogus") is .Err(_)
+    assert plural_category_decimal("en", "1.2.3") is .Err(_)
+}
+
+test "cldr plural pt-PT vi es it ca" {
+    assert plural_category("pt", 0) == "one"
+    assert plural_category_f("pt", 1.5) == "one"
+    assert plural_category("pt-PT", 0) == "other"
+    assert plural_category_f("pt-PT", 0.5) == "other"
+    assert plural_category_f("pt-PT", 1.5) == "other"
+    assert plural_category("pt-PT", 1) == "one"
+    assert plural_category("pt-PT", 1000000) == "many"
+    assert plural_category_decimal("pt-PT", "1.0") is .Ok("other")
+    // vi per CLDR 49.
+    assert plural_category("vi", 0) == "one"
+    assert plural_category_f("vi", 0.5) == "one"
+    assert plural_category("vi", 1) == "one"
+    assert plural_category("vi", 2) == "other"
+    assert plural_category_f("vi", 1.5) == "other"
+    for lang in ["es", "it", "ca"] {
+        assert plural_category(lang, 0) == "other"
+        assert plural_category(lang, 1) == "one"
+        assert plural_category(lang, 2) == "other"
+        assert plural_category(lang, 1000000) == "many"
+        assert plural_category(lang, 1500000) == "other"
+    }
+    assert plural_categories("ar").len() == 6
+    assert plural_categories("id").len() == 1
+    assert plural_categories("pt-PT").len() == 3
+}
+
+test "plural category follows message locale" {
+    let t = Translator.new("en")
+    t.add_entry("en", "files.one", "{count} file")
+    t.add_entry("en", "files.other", "{count} files")
+    // Indonesian request, English message: English rule and count.
+    assert t.plural("id-ID", "files", 1, params()) == "1 file"
+    assert t.plural("id-ID", "files", 2500, params()) == "2,500 files"
+    let t2 = Translator.new("ru")
+    t2.add_entry("ru", "files.one", "{count} one-ru")
+    t2.add_entry("ru", "files.few", "{count} few-ru")
+    t2.add_entry("ru", "files.many", "{count} many-ru")
+    assert t2.plural("en", "files", 5, params()) == "5 many-ru"
+    assert t2.plural("en", "files", 2, params()) == "2 few-ru"
+    let frac = t.plural_decimal("id-ID", "files", "1.0", params())
+    assert frac is .Ok("1.0 files")
+    assert t.plural_decimal("en", "files", "bogus", params()) is .Err(_)
+}
+
+test "json catalog strictness" {
+    assert parse_catalog("{\"a\": tru}") is .Err(_)
+    assert parse_catalog("{\"a\": truely}") is .Err(_)
+    assert parse_catalog("{\"a\": 1.2.3}") is .Err(_)
+    assert parse_catalog("{\"a\": +1}") is .Err(_)
+    assert parse_catalog("{\"a\": 01}") is .Err(_)
+    assert parse_catalog("{\"a\": .5}") is .Err(_)
+    assert parse_catalog("{\"a\": 1e}") is .Err(_)
+    assert parse_catalog("{\"a\": true, \"b\": null, \"c\": -1.5e3}") is .Ok(_)
+    assert parse_catalog("{\"\": \"x\"}") is .Err(_)
+    assert parse_catalog("{\"a\": {\"\": \"x\"}}") is .Err(_)
+    assert parse_catalog("{\"a\": \"x\", \"a\": \"y\"}") is .Err(_)
+    assert parse_catalog("{\"a\": \"x\", \"a\": null}") is .Err(_)
+    assert parse_catalog("{\"a.b\": \"x\", \"a\": {\"b\": \"y\"}}") is .Err(_)
+    assert parse_catalog("{\"a\": [\"x\"], \"a.0\": \"y\"}") is .Err(_)
+    // BOM accepted, as in PO.
+    let bom = parse_catalog("\u{feff}{\"a\": \"x\"}")
+    assert bom is .Ok(_)
+    // Raw control character in a string is malformed JSON.
+    assert parse_catalog("{\"a\": \"x\ty\"}") is .Err(_)
+    // Orphan high surrogate does not eat the next escape.
+    let orphan = parse_catalog("{\"a\": \"\\ud800\\u0041\"}")
+    assert orphan is .Ok(_)
+    let entries = match orphan {
+        .Ok(v) => v,
+        .Err(_) => Map.new<str, str>(),
+    }
+    assert (entries.lookup("a") ?? "") == "\u{fffd}A"
+    // Nesting past the cap is an error, not a stack overflow.
+    let deep = "{\"a\":"
+    let i: u64 = 0
+    loop {
+        if i >= 200 { break }
+        deep.push("{\"a\":")
+        i = i + 1
+    }
+    deep.push("\"x\"")
+    i = 0
+    loop {
+        if i >= 201 { break }
+        deep.push("}")
+        i = i + 1
+    }
+    assert parse_catalog(deep) is .Err(_)
+}
+
+test "catalog to json escapes controls" {
+    let entries = Map.new<str, str>()
+    entries.insert("k", "a\u{0}b\u{8}c\u{c}d\u{1f}e")
+    let text = catalog_to_json(entries)
+    assert !text.contains("\u{0}")
+    assert text.contains("\\u0000")
+    assert text.contains("\\b")
+    assert text.contains("\\f")
+    let back = parse_catalog(text)
+    assert back is .Ok(_)
+    let restored = match back {
+        .Ok(v) => v,
+        .Err(_) => Map.new<str, str>(),
+    }
+    assert (restored.lookup("k") ?? "") == "a\u{0}b\u{8}c\u{c}d\u{1f}e"
+}
+
+test "interpolate html and bounds" {
+    let p = params()
+    p.insert("name", "<Ana & \"Co\">")
+    assert interpolate_html("Hi {name}", p) ==
+        "Hi &lt;Ana &amp; &quot;Co&quot;&gt;"
+    assert interpolate("Hi {name}", p) == "Hi <Ana & \"Co\">"
+    // Substituted values are never rescanned.
+    let p2 = params()
+    p2.insert("x", "{x}")
+    assert interpolate("{x}", p2) == "{x}"
+    // Unmatched braces stay literal and linear.
+    assert interpolate("{{name}", p) == "{<Ana & \"Co\">"
+    assert interpolate("{unclosed", p) == "{unclosed"
+}
+
+test "normalize locale aliases and extensions" {
+    assert normalize_locale("-en") == "en"
+    assert normalize_locale("in-ID") == "id-ID"
+    assert normalize_locale("iw-IL") == "he-IL"
+    assert normalize_locale("mo-MD") == "ro-MD"
+    assert normalize_locale("en-u-ca-buddhist") == "en-u-ca-buddhist"
+    assert region_of("en-u-ca-buddhist") == ""
+    assert region_of("zh-Hant-TW") == "TW"
+    assert region_of("es-419") == "419"
+    assert plural_category("in", 1) == "other"
+}
+
+test "negotiation likely subtags and wildcard" {
+    let avail = Vec.new<str>()
+    avail.push("zh-Hans")
+    avail.push("zh-Hant")
+    assert negotiate_accept_language("zh-TW", avail, "en-US") == "zh-Hant"
+    assert negotiate_accept_language("zh-CN", avail, "en-US") == "zh-Hans"
+    let es = Vec.new<str>()
+    es.push("es-ES")
+    es.push("es-MX")
+    assert negotiate_accept_language("es-419", es, "en-US") == "es-MX"
+    let one = Vec.new<str>()
+    one.push("id-ID")
+    let wish = Vec.new<str>()
+    wish.push("*")
+    assert negotiate(wish, one, "en-US") == "id-ID"
+}
+
+test "remove entry and currency zero digits" {
+    let t = Translator.new("en")
+    t.add_entry("en", "a", "A")
+    assert t.remove_entry("en", "a")
+    assert !t.remove_entry("en", "a")
+    assert t.translate("en", "a") == "a"
+    assert currency_exponent("AFN") == 0
+    assert currency_exponent("IRR") == 0
+    assert currency_exponent("YER") == 0
+    assert currency_exponent("KWD") == 3
+    assert format_date("en", 5, 1, 5) == "0005-01-05"
+}
+
+test "checked date time and utc label" {
+    assert format_date_checked("en", 2026, 2, 30) is .Err(_)
+    assert format_date_checked("en", 2026, 13, 1) is .Err(_)
+    assert format_date_checked("en", 2024, 2, 29) is .Ok("2024-02-29")
+    assert format_date_long_checked("id-ID", 2026, 1, 5) is
+        .Ok("5 Januari 2026")
+    assert format_time_checked("en-US", 24, 0, 0) is .Err(_)
+    assert format_time_checked("en-US", 23, 60, 0) is .Err(_)
+    assert format_time_checked("en-US", 23, 59, 60) is .Err(_)
+    assert format_time_checked("id-ID", 13, 5, 9) is .Ok("13.05.09")
+    assert format_unix_datetime_utc("en-US", 0).contains("UTC")
+    assert supported_date_locales().contains("id-ID")
+    assert format_number_checked("en-US", 1.5, 11) is .Err(_)
+    assert format_number_checked("en-US", 1.5, 2) is .Ok("1.50")
+}
+
+test "placeholder validation" {
+    assert placeholders("Hi {name}, {{ count }} new %{total}").len() == 3
+    assert placeholders_match("Hi {name}", "Halo {name}")
+    assert !placeholders_match("Hi {name}", "Halo")
+    assert !placeholders_match("Hi {name}", "Halo {nama}")
+    let avail = Vec.new<str>()
+    avail.push("en-US")
+    assert negotiate_accept_language_opt("en;q=0", avail, "en-US") is .None
+    assert negotiate_accept_language_opt("en", avail, "en-US") is
+        .Some("en-US")
+}
+
+test "json catalog empty key segments" {
+    assert parse_catalog("{\"a..b\": \"x\"}") is .Err(_)
+    assert parse_catalog("{\".a\": \"x\"}") is .Err(_)
+    assert parse_catalog("{\"a.\": \"x\"}") is .Err(_)
+    assert parse_catalog("{\".\": \"x\"}") is .Err(_)
+}
+
+test "json catalog claimed path budget" {
+    let text = "{\"a\": [1"
+    let i: u64 = 0
+    loop {
+        if i >= 600000 { break }
+        text.push(",1")
+        i = i + 1
+    }
+    text.push("]}")
+    assert parse_catalog(text) is .Err(m) && m.contains("budget")
+}
+
+test "json catalog claimed path byte budget" {
+    let key = ""
+    let i: u64 = 0
+    loop {
+        if i >= 10000 { break }
+        key.push("k")
+        i = i + 1
+    }
+    let text = ""
+    i = 0
+    loop {
+        if i >= 60 { break }
+        text.push("{\"${key}\":")
+        i = i + 1
+    }
+    text.push("\"x\"")
+    i = 0
+    loop {
+        if i >= 60 { break }
+        text.push("}")
+        i = i + 1
+    }
+    assert parse_catalog(text) is .Err(m) && m.contains("budget")
+}
+
+test "placeholder match cannot hide nested injection" {
+    // interpolate rescans the interior of an invalid brace group,
+    // so placeholders must report the nested name too: otherwise
+    // placeholders_match approves a translation that substitutes
+    // a parameter the source message never referenced.
+    assert !placeholders_match("Hi {name}", "Halo {name} {x {secret}}")
+    assert placeholders("{x {secret}}").contains("secret")
+    assert placeholders("{{{secret}}}").contains("secret")
+    assert placeholders("%{x {secret}}").contains("secret")
+    assert !placeholders_match("Hi {name}",
+        "Halo {name, plural, one {{secret}} other {x}}")
+    // Plain ICU MessageFormat syntax stays inert: no select/plural
+    // evaluation and no placeholder is invented from it.
+    let p = params()
+    p.insert("count", "3")
+    assert interpolate(
+        "{count, plural, one {# item} other {# items}}", p) ==
+        "{count, plural, one {# item} other {# items}}"
+    assert placeholders(
+        "{count, plural, one {# item} other {# items}}").is_empty()
+    // Valid templates still match exactly as before.
+    assert placeholders_match("Hi {name}", "Halo {{ name }}")
+}
+
+test "locale fallback traversal is rejected" {
+    assert normalize_locale("../../etc/passwd") == ""
+    assert normalize_locale("id-../../en") == ""
+    assert normalize_locale("..\\..\\id") == ""
+    assert normalize_locale("en-US\nSet-Cookie: x") == ""
+    assert normalize_locale("123-456") == ""
+    assert normalize_locale("en-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == ""
+    assert normalize_locale("*") == ""
+    assert normalize_locale("e") == ""
+    // Legitimate tags keep working, extensions included.
+    assert normalize_locale("zh-Hant-TW") == "zh-Hant-TW"
+    assert normalize_locale("es-419") == "es-419"
+    assert normalize_locale("de-CH-1901") == "de-CH-1901"
+    assert normalize_locale("en-x-private") == "en-x-private"
+    assert normalize_locale("i-klingon") == "i-klingon"
+    assert normalize_locale("en-u-ca-buddhist") == "en-u-ca-buddhist"
+    let chain = fallback_chain("id-../../en", "en-US", Vec.new<str>())
+    assert std.text.join(chain, ",") == "en-US,en"
+    let t = Translator.new("en")
+    t.add_entry("../../etc", "k", "PWNED")
+    assert t.locales().is_empty()
+    assert t.translate("../../etc", "k") == "k"
+    assert t.add_json("../../etc", "{\"k\": \"v\"}") is .Err(_)
+    t.set_default("../../etc")
+    t.add_entry("en", "hello", "Hello")
+    assert t.translate("fr", "hello") == "Hello"
+    // The wish-list wildcard still works through negotiate.
+    let avail = Vec.new<str>()
+    avail.push("id-ID")
+    let wish = Vec.new<str>()
+    wish.push("*")
+    assert negotiate(wish, avail, "en-US") == "id-ID"
+}
+
+test "currency code injection and format overflow bounds" {
+    // Invalid codes never echo caller text into the amount.
+    assert format_money_minor("en-US", 100, "USD\nFAKE 0") == "??? 1.00"
+    assert format_currency("en-US", 1.0, "<script>") == "??? 1.00"
+    assert format_currency_decimals("en-US", -1.0, "us", 2) == "-??? 1.00"
+    assert format_currency("en-US", 12.5, "XYZ") == "XYZ 12.50"
+    assert format_currency("en-US", 12.5, " usd ") == "$12.50"
+    // Extremes render exactly, never wrap.
+    assert format_int("en-US", -9223372036854775807 - 1) ==
+        "-9,223,372,036,854,775,808"
+    assert format_money_minor("en-US", -9223372036854775807 - 1, "USD") ==
+        "-$92,233,720,368,547,758.08"
+    assert format_unix_datetime("en-US", 9223372036854775807)
+        .contains("292277026596")
+    assert format_unix_datetime("en-US", -9223372036854775807 - 1)
+        .contains("-292277022657")
+    // A long run of 9s rounds up exactly (and linearly).
+    let nines = ""
+    let i: u64 = 0
+    loop {
+        if i >= 5000 { break }
+        nines.push("9")
+        i = i + 1
+    }
+    let rounded = format_number_decimal("en-US", "${nines}.5", 0)
+    assert rounded is .Ok(v) && v.len() == 6667 && v.starts_with("100,000")
 }

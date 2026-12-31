@@ -440,26 +440,470 @@ test "po bytes transcode latin1 and windows-1252" {
 }
 
 test "mo catalog in latin1 charset" {
-    // Build an MO whose header declares ISO-8859-1 and whose
-    // translation holds a raw 0xE9 byte.
-    let catalog = match parse_po("msgid \"\"\nmsgstr \"Language: fr\\nContent-Type: text/plain; charset=ISO-8859-1\\n\"\n\nmsgid \"Coffee\"\nmsgstr \"Cafe\"\n") {
-        .Ok(v) => v, .Err(_) => id_po(),
-    }
-    let bytes = catalog.to_mo()
-    // Replace the final "Cafe" e with a raw latin1 é byte; the
-    // string length and NUL terminator stay the same.
-    let i = bytes.len()
+    // Hand-built MO: header declares ISO-8859-1, translation holds
+    // a raw 0xE9 byte. to_mo writes UTF-8, so it must not keep
+    // declaring Latin-1.
+    let header_text = "Language: fr\nContent-Type: text/plain; charset=ISO-8859-1\n"
+    let strings_at: u64 = 60
+    let coffee_at = strings_at + 1
+    let header_at = coffee_at + 7
+    let cafe_at = header_at + header_text.len() + 1
+    let total = cafe_at + 5
+    let bytes = Vec.filled<u8>(total, 0)
+    mo_put_u32(mut bytes, 0, 2500072158)
+    mo_put_u32(mut bytes, 8, 2)
+    mo_put_u32(mut bytes, 12, 28)
+    mo_put_u32(mut bytes, 16, 44)
+    mo_put_u32(mut bytes, 28, 0)
+    mo_put_u32(mut bytes, 32, strings_at)
+    mo_put_u32(mut bytes, 36, 6)
+    mo_put_u32(mut bytes, 40, coffee_at)
+    mo_put_u32(mut bytes, 44, header_text.len())
+    mo_put_u32(mut bytes, 48, header_at)
+    mo_put_u32(mut bytes, 52, 4)
+    mo_put_u32(mut bytes, 56, cafe_at)
+    let coffee = "Coffee"
+    let i: u64 = 0
     loop {
-        if i == 0 { break }
-        i = i - 1
-        if bytes[i] == 101 && i + 1 < bytes.len() && bytes[i + 1] == 0 {
-            bytes[i] = 233
-            break
-        }
+        if i >= coffee.len() { break }
+        bytes[coffee_at + i] = coffee.byte(i)
+        i = i + 1
     }
+    i = 0
+    loop {
+        if i >= header_text.len() { break }
+        bytes[header_at + i] = header_text.byte(i)
+        i = i + 1
+    }
+    bytes[cafe_at] = 67
+    bytes[cafe_at + 1] = 97
+    bytes[cafe_at + 2] = 102
+    bytes[cafe_at + 3] = 233
     let parsed = parse_mo(bytes)
     assert parsed is .Ok(_)
     let restored = match parsed { .Ok(v) => v, .Err(_) => id_po() }
     assert restored.charset() == "iso-8859-1"
     assert (restored.translate("Coffee") ?? "") == "Café"
+    let again = parse_mo(restored.to_mo())
+    assert again is .Ok(_)
+    let twice = match again { .Ok(v) => v, .Err(_) => id_po() }
+    assert twice.charset() == "utf-8"
+    assert (twice.translate("Coffee") ?? "") == "Café"
+    let po_text = restored.to_po()
+    let po_bytes = Vec.new<u8>()
+    let j: u64 = 0
+    loop {
+        if j >= po_text.len() { break }
+        po_bytes.push(po_text.byte(j))
+        j = j + 1
+    }
+    let po_again = parse_po_bytes(po_bytes)
+    assert po_again is .Ok(_)
+    let po_twice = match po_again { .Ok(v) => v, .Err(_) => id_po() }
+    assert (po_twice.translate("Coffee") ?? "") == "Café"
+}
+
+fn mo_put_u32(mut bytes: Vec<u8>, offset: u64, value: u64) {
+    bytes[offset] = (value % 256).to_u8()
+    bytes[offset + 1] = ((value / 256) % 256).to_u8()
+    bytes[offset + 2] = ((value / 65536) % 256).to_u8()
+    bytes[offset + 3] = ((value / 16777216) % 256).to_u8()
+}
+
+test "plural expression overflow saturates" {
+    let max: i64 = 9223372036854775807
+    let min: i64 = 0 - 9223372036854775807 - 1
+    assert eval_plural_expression("n*n", max) is .Ok(9223372036854775807)
+    assert eval_plural_expression("n+1", max) is .Ok(9223372036854775807)
+    assert eval_plural_expression("n-1", min) is .Ok(v) && v == min
+    assert eval_plural_expression("-n", min) is .Ok(9223372036854775807)
+    assert eval_plural_expression("n/-1", min) is .Ok(9223372036854775807)
+    assert eval_plural_expression("n%-1", min) is .Ok(0)
+    assert eval_plural_expression("n<<62", 4) is .Ok(9223372036854775807)
+    assert eval_plural_expression("9223372036854775807", 1) is
+        .Ok(9223372036854775807)
+    assert eval_plural_expression("9223372036854775808", 1) is .Err(_)
+    assert parse_plural_forms("nplurals=2; pluralx=n;") is .Err(_)
+    assert parse_plural_forms("npluralsx=2; plural=n;") is .Err(_)
+}
+
+test "po strict escapes and structure" {
+    assert parse_po("msgid \"a\"\nmsgstr \"\\d\"\n") is .Err(_)
+    assert parse_po("msgid \"a\"\nmsgstr \"\\400\"\n") is .Err(_)
+    assert parse_po("msgid \"a\"\nmsgstr \"\\x\"\n") is .Err(_)
+    // A long hex escape reduces modulo 256 instead of overflowing.
+    let hexes = ""
+    let i: u64 = 0
+    loop {
+        if i >= 40 { break }
+        hexes.push("f")
+        i = i + 1
+    }
+    assert parse_po("msgid \"a\"\nmsgstr \"\\x${hexes}\"\n") is .Err(_)
+    // Second header, and header after entries, are errors.
+    assert parse_po("msgid \"\"\nmsgstr \"Language: id\\n\"\n\nmsgid \"\"\nmsgstr \"Language: en\\n\"\n") is .Err(_)
+    assert parse_po("msgid \"a\"\nmsgstr \"b\"\n\nmsgid \"\"\nmsgstr \"Language: id\\n\"\n") is .Err(_)
+    // msgid_plural after msgstr, duplicate msgctxt.
+    assert parse_po("msgid \"a\"\nmsgstr \"b\"\nmsgid_plural \"as\"\n") is .Err(_)
+    assert parse_po("msgctxt \"x\"\nmsgctxt \"y\"\nmsgid \"a\"\nmsgstr \"b\"\n") is .Err(_)
+    // NUL / context separator bytes cannot round-trip through MO.
+    assert parse_po("msgid \"a\\000b\"\nmsgstr \"c\"\n") is .Err(_)
+    assert parse_po("msgid \"a\\004b\"\nmsgstr \"c\"\n") is .Err(_)
+}
+
+test "mo shared string amplification is capped" {
+    // 64 entries all pointing at one shared 200000-byte string:
+    // a ~201 KiB file claiming 25.6 MB of decoded strings.
+    let count: u64 = 64
+    let string_len: u64 = 200000
+    let tables_at: u64 = 28
+    let strings_at = tables_at + count * 16
+    let total = strings_at + string_len + 1
+    let bytes = Vec.filled<u8>(total, 97)
+    mo_put_u32(mut bytes, 0, 2500072158)
+    mo_put_u32(mut bytes, 4, 0)
+    mo_put_u32(mut bytes, 8, count)
+    mo_put_u32(mut bytes, 12, tables_at)
+    mo_put_u32(mut bytes, 16, tables_at + count * 8)
+    mo_put_u32(mut bytes, 20, 0)
+    mo_put_u32(mut bytes, 24, 0)
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        mo_put_u32(mut bytes, tables_at + i * 8, string_len)
+        mo_put_u32(mut bytes, tables_at + i * 8 + 4, strings_at)
+        mo_put_u32(mut bytes, tables_at + count * 8 + i * 8, string_len)
+        mo_put_u32(mut bytes, tables_at + count * 8 + i * 8 + 4, strings_at)
+        i = i + 1
+    }
+    bytes[total - 1] = 0
+    let parsed = parse_mo(bytes)
+    assert parsed is .Err(m) && m.contains("budget")
+}
+
+test "mo unsorted and excess forms rejected" {
+    let catalog = id_po()
+    let bytes = catalog.to_mo()
+    // Swap the first two original-table entries: originals are no
+    // longer ascending (the empty header original moves second).
+    let count = bytes[8].to_u64()
+    assert count >= 2
+    let first = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 8 { break }
+        first.push(bytes[28 + i])
+        i = i + 1
+    }
+    i = 0
+    loop {
+        if i >= 8 { break }
+        bytes[28 + i] = bytes[36 + i]
+        bytes[36 + i] = first[i]
+        i = i + 1
+    }
+    assert parse_mo(bytes) is .Err(_)
+    // A translation with more than 16 NUL-separated forms.
+    let raw = Vec.filled<u8>(67, 0)
+    mo_put_u32(mut raw, 0, 2500072158)
+    mo_put_u32(mut raw, 8, 1)
+    mo_put_u32(mut raw, 12, 28)
+    mo_put_u32(mut raw, 16, 36)
+    mo_put_u32(mut raw, 28, 1)
+    mo_put_u32(mut raw, 32, 44)
+    mo_put_u32(mut raw, 36, 20)
+    mo_put_u32(mut raw, 40, 46)
+    raw[44] = 97
+    assert parse_mo(raw) is .Err(_)
+}
+
+test "gettext with interpolation" {
+    let t = Translator.new("en-US")
+    let po = "msgid \"\"\nmsgstr \"Language: id\\nPlural-Forms: nplurals=1; plural=0;\\n\"\n\nmsgid \"Hello, {name}!\"\nmsgstr \"Halo, {name}!\"\n\nmsgid \"{count} file\"\nmsgid_plural \"{count} files\"\nmsgstr[0] \"{count} berkas\"\n"
+    assert t.add_po("id-ID", po) is .Ok(_)
+    let p = params()
+    p.insert("name", "Ana")
+    assert t.gettext_with("id-ID", "Hello, {name}!", p) == "Halo, Ana!"
+    assert t.ngettext("id-ID", "{count} file", "{count} files", 2500) ==
+        "{count} berkas"
+    assert t.ngettext_with("id-ID", "{count} file", "{count} files",
+        2500, params()) == "2.500 berkas"
+}
+
+test "merge reload untranslated removes stale plain entry" {
+    let t = Translator.new("en-US")
+    assert t.add_po("id-ID",
+        "msgid \"Hello\"\nmsgstr \"Halo\"\n") is .Ok(_)
+    assert t.translate("id-ID", "Hello") == "Halo"
+    assert t.gettext("id-ID", "Hello") == "Halo"
+    // Reload with the message untranslated: both paths must agree
+    // the translation is gone, not serve the stale plain copy.
+    assert t.add_po("id-ID",
+        "msgid \"Hello\"\nmsgstr \"\"\n") is .Ok(_)
+    assert t.gettext("id-ID", "Hello") == "Hello"
+    assert t.translate("id-ID", "Hello") == "Hello"
+}
+
+test "gettext only locale is visible" {
+    let t = Translator.new("en-US")
+    // Plural-only with an empty first form: no plain entry is
+    // mirrored, so visibility must come from the gettext catalog.
+    let po = "msgid \"\"\nmsgstr \"Plural-Forms: nplurals=2; plural=(n != 1);\\n\"\n\nmsgid \"{count} file\"\nmsgid_plural \"{count} files\"\nmsgstr[0] \"\"\nmsgstr[1] \"{count} berkas\"\n"
+    assert t.add_po("id-ID", po) is .Ok(_)
+    assert t.locales().contains("id-ID")
+    assert t.has_exact("id-ID", "{count} file")
+    assert t.has_key("id-ID", "{count} file")
+    assert t.to_json("id-ID") is .Ok(_)
+    assert t.ngettext("id-ID", "{count} file", "{count} files", 3) ==
+        "{count} berkas"
+}
+
+test "plural expression octal literals" {
+    assert eval_plural_expression("n==010", 8) is .Ok(1)
+    assert eval_plural_expression("n==010", 10) is .Ok(0)
+    assert eval_plural_expression("08", 1) is .Err(_)
+    assert eval_plural_expression("0", 1) is .Ok(0)
+}
+
+test "plural expression nesting cap" {
+    let parens = ""
+    let i: u64 = 0
+    loop {
+        if i >= 400 { break }
+        parens.push("(")
+        i = i + 1
+    }
+    parens.push("n")
+    i = 0
+    loop {
+        if i >= 400 { break }
+        parens.push(")")
+        i = i + 1
+    }
+    assert eval_plural_expression(parens, 1) is .Err(_)
+    let bangs = ""
+    i = 0
+    loop {
+        if i >= 900 { break }
+        bangs.push("!")
+        i = i + 1
+    }
+    bangs.push("n")
+    assert eval_plural_expression(bangs, 1) is .Err(_)
+    assert eval_plural_expression("((((n))))", 3) is .Ok(3)
+}
+
+test "plural forms duplicate keys rejected" {
+    assert parse_plural_forms("nplurals=1; nplurals=2; plural=0;") is .Err(_)
+    assert parse_plural_forms("nplurals=2; plural=0; plural=(n!=1);") is .Err(_)
+}
+
+test "po msgstr spelling must match plurality" {
+    // Plural entry must use msgstr[n], singular must use msgstr.
+    assert parse_po("msgid \"a\"\nmsgid_plural \"as\"\nmsgstr \"x\"\n") is .Err(_)
+    assert parse_po("msgid \"a\"\nmsgstr[0] \"x\"\n") is .Err(_)
+    assert parse_po("msgid \"a\"\nmsgid_plural \"as\"\nmsgstr \"x\"\nmsgstr[1] \"y\"\n") is .Err(_)
+    assert parse_po("msgid \"a\"\nmsgid_plural \"as\"\nmsgstr[0] \"x\"\nmsgstr \"y\"\n") is .Err(_)
+}
+
+test "po obsolete and live lines must not mix" {
+    assert parse_po("msgid \"a\"\n#~ msgstr \"x\"\n") is .Err(_)
+    assert parse_po("#~ msgid \"a\"\nmsgstr \"x\"\n") is .Err(_)
+    assert parse_po("#~ msgid \"a\"\n\"b\"\n#~ msgstr \"x\"\n") is .Err(_)
+    assert parse_po("msgid \"a\"\n#~ \"b\"\nmsgstr \"x\"\n") is .Err(_)
+    assert parse_po("#~ msgctxt \"c\"\nmsgid \"a\"\nmsgstr \"x\"\n") is .Err(_)
+}
+
+test "po plural form gap rejected" {
+    let po = "msgid \"\"\nmsgstr \"Plural-Forms: nplurals=3; plural=n;\\n\"\n\nmsgid \"a\"\nmsgid_plural \"as\"\nmsgstr[0] \"x\"\nmsgstr[2] \"z\"\n"
+    assert parse_po(po) is .Err(_)
+}
+
+test "po bytes charset comes from the header entry only" {
+    // A comment mentioning another charset must not transcode the
+    // UTF-8 catalog that follows it.
+    let po = "# charset=ISO-8859-1\nmsgid \"\"\nmsgstr \"Content-Type: text/plain; charset=UTF-8\\n\"\n\nmsgid \"Coffee\"\nmsgstr \"Café\"\n"
+    let bytes = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= po.len() { break }
+        bytes.push(po.byte(i))
+        i = i + 1
+    }
+    let parsed = parse_po_bytes(bytes)
+    assert parsed is .Ok(_)
+    let catalog = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+    assert (catalog.translate("Coffee") ?? "") == "Café"
+}
+
+test "po duplicate header fields rejected" {
+    let po = "msgid \"\"\nmsgstr \"Plural-Forms: nplurals=1; plural=0;\\nplural-forms: nplurals=2; plural=(n!=1);\\n\"\n\nmsgid \"a\"\nmsgstr \"b\"\n"
+    assert parse_po(po) is .Err(_)
+    let po2 = "msgid \"\"\nmsgstr \"Language: id\\nLanguage: en\\n\"\n\nmsgid \"a\"\nmsgstr \"b\"\n"
+    assert parse_po(po2) is .Err(_)
+}
+
+test "charset parameter spacing and quotes" {
+    // charset with spaces around = must still be recognized:
+    // an unsupported one is rejected, a latin1 one transcodes.
+    assert parse_po("msgid \"\"\nmsgstr \"Content-Type: text/plain; charset = UTF-16\\n\"\n\nmsgid \"a\"\nmsgstr \"b\"\n") is .Err(_)
+    let c = match parse_po("msgid \"\"\nmsgstr \"Content-Type: text/plain; charset = \\\"ISO-8859-1\\\"\\n\"\n\nmsgid \"a\"\nmsgstr \"b\"\n") {
+        .Ok(v) => v, .Err(_) => id_po(),
+    }
+    assert c.charset() == "iso-8859-1"
+    // Two charset parameters are ambiguous, not first-wins.
+    assert parse_po("msgid \"\"\nmsgstr \"Content-Type: text/plain; charset=UTF-8; charset=ISO-8859-1\\n\"\n\nmsgid \"a\"\nmsgstr \"b\"\n") is .Err(_)
+}
+
+test "mo declared ascii rejects high bytes" {
+    let catalog = match parse_po("msgid \"\"\nmsgstr \"Content-Type: text/plain; charset=UTF-8\\n\"\n\nmsgid \"Coffee\"\nmsgstr \"Café\"\n") {
+        .Ok(v) => v, .Err(_) => id_po(),
+    }
+    let bytes = catalog.to_mo()
+    // Rewrite charset=UTF-8 to charset=ascii (same length) in place.
+    let needle = "UTF-8"
+    let i: u64 = 0
+    loop {
+        if i + 5 > bytes.len() { break }
+        let hit = true
+        let k: u64 = 0
+        loop {
+            if k >= 5 { break }
+            if bytes[i + k] != needle.byte(k) { hit = false }
+            k = k + 1
+        }
+        if hit {
+            let repl = "ascii"
+            k = 0
+            loop {
+                if k >= 5 { break }
+                bytes[i + k] = repl.byte(k)
+                k = k + 1
+            }
+            break
+        }
+        i = i + 1
+    }
+    assert parse_mo(bytes) is .Err(_)
+}
+
+test "merge plural forms case variant replaces rule" {
+    let t = Translator.new("en-US")
+    assert t.add_po("id-ID", "msgid \"\"\nmsgstr \"Plural-Forms: nplurals=1; plural=0;\\n\"\n\nmsgid \"a\"\nmsgid_plural \"as\"\nmsgstr[0] \"x\"\n") is .Ok(_)
+    assert t.add_po("id-ID", "msgid \"\"\nmsgstr \"plural-forms: nplurals=2; plural=(n!=1);\\n\"\n\nmsgid \"b\"\nmsgstr \"y\"\n") is .Ok(_)
+    // The merged catalog must not keep the stale Plural-Forms:
+    // n=5 now selects form 1, which entry a does not have, so the
+    // plural msgid serves instead of form 0.
+    assert t.ngettext("id-ID", "a", "as", 5) == "as"
+    assert t.ngettext("id-ID", "a", "as", 1) == "x"
+}
+
+test "po obsolete reload evicts stale translation" {
+    let t = Translator.new("en")
+    assert t.add_po("id", "msgid \"Hi\"\nmsgstr \"Halo\"\n") is .Ok(_)
+    assert t.gettext("id", "Hi") == "Halo"
+    // Reload where the message is now only an obsolete record:
+    // the deleted translation must not resurrect.
+    assert t.add_po("id", "#~ msgid \"Hi\"\n#~ msgstr \"Halo\"\n") is .Ok(_)
+    assert t.gettext("id", "Hi") == "Hi"
+    assert t.translate("id", "Hi") == "Hi"
+    assert !t.has_key("id", "Hi")
+    // A catalog carrying both the live entry and its obsolete
+    // predecessor keeps serving the live one.
+    assert t.add_po("id",
+        "#~ msgid \"Hi\"\n#~ msgstr \"Lama\"\n\nmsgid \"Hi\"\nmsgstr \"Baru\"\n")
+        is .Ok(_)
+    assert t.gettext("id", "Hi") == "Baru"
+    assert t.translate("id", "Hi") == "Baru"
+    assert t.has_key("id", "Hi")
+    // Invalid locale loads nothing.
+    assert t.add_po("../../etc", "msgid \"Hi\"\nmsgstr \"PWNED\"\n") is .Ok(0)
+    assert !t.locales().contains("../../etc")
+}
+
+test "po fuzzy flag case variants stay fuzzy" {
+    for flag_line in ["#, fuzzy", "#, Fuzzy", "#, FUZZY", "#,fuzzy,python-format"] {
+        let parsed = parse_po("${flag_line}\nmsgid \"A\"\nmsgstr \"B\"\n")
+        assert parsed is .Ok(_)
+        let catalog = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+        assert catalog.translate("A").is_none()
+        let entry = catalog.find("A") ?? catalog.entries()[0].clone()
+        assert entry.is_fuzzy()
+    }
+}
+
+test "mo offset overflow and header form variants rejected" {
+    let catalog = match parse_po(
+        "msgid \"\"\nmsgstr \"Content-Type: text/plain; charset=UTF-8\\n\"\n\nmsgid \"Hi\"\nmsgstr \"Halo\"\n") {
+        .Ok(v) => v, .Err(_) => id_po(),
+    }
+    let good = catalog.to_mo()
+    assert parse_mo(good) is .Ok(_)
+    // u32-max fields widen to u64: no sum wraps back into range.
+    let b1 = good.clone()
+    mo_put_u32(mut b1, 8, 4294967295)
+    assert parse_mo(b1) is .Err(_)
+    let b2 = good.clone()
+    mo_put_u32(mut b2, 12, 4294967295)
+    assert parse_mo(b2) is .Err(_)
+    let b3 = good.clone()
+    mo_put_u32(mut b3, 28, 4294967295)
+    mo_put_u32(mut b3, 32, 4294967295)
+    assert parse_mo(b3) is .Err(_)
+    let b4 = good.clone()
+    mo_put_u32(mut b4, 28, 16)
+    mo_put_u32(mut b4, 32, 4294967280)
+    assert parse_mo(b4) is .Err(_)
+    // A declared hash table must point inside the file.
+    let b5 = good.clone()
+    mo_put_u32(mut b5, 20, 4294967295)
+    mo_put_u32(mut b5, 24, 4294967295)
+    assert parse_mo(b5) is .Err(_)
+    // An empty original pointing into the header is not a string.
+    let b6 = good.clone()
+    mo_put_u32(mut b6, 28, 0)
+    mo_put_u32(mut b6, 32, 4)
+    assert parse_mo(b6) is .Err(_)
+    // Header translation with a second NUL-separated form hides a
+    // second header from the charset/plural checks: rejected.
+    let raw = Vec.filled<u8>(120, 0)
+    mo_put_u32(mut raw, 0, 2500072158)
+    mo_put_u32(mut raw, 8, 2)
+    mo_put_u32(mut raw, 12, 28)
+    mo_put_u32(mut raw, 16, 44)
+    // originals: "" at 60, "Hi" at 61; translations at 64 and 84.
+    mo_put_u32(mut raw, 28, 0)
+    mo_put_u32(mut raw, 32, 60)
+    mo_put_u32(mut raw, 36, 2)
+    mo_put_u32(mut raw, 40, 61)
+    mo_put_u32(mut raw, 44, 18)
+    mo_put_u32(mut raw, 48, 64)
+    mo_put_u32(mut raw, 52, 4)
+    mo_put_u32(mut raw, 56, 84)
+    raw[61] = 72
+    raw[62] = 105
+    let header = "Language: id\n"
+    let i: u64 = 0
+    loop {
+        if i >= header.len() { break }
+        raw[64 + i] = header.byte(i)
+        i = i + 1
+    }
+    // Byte 64+13 is the form separator NUL (already zero); the
+    // second form starts at 78 and runs to the NUL at 82.
+    let second = "evil"
+    i = 0
+    loop {
+        if i >= second.len() { break }
+        raw[78 + i] = second.byte(i)
+        i = i + 1
+    }
+    let halo = "Halo"
+    i = 0
+    loop {
+        if i >= halo.len() { break }
+        raw[84 + i] = halo.byte(i)
+        i = i + 1
+    }
+    assert parse_mo(raw) is .Err(m) && m.contains("header")
 }

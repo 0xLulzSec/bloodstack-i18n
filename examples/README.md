@@ -1,6 +1,6 @@
 # Example
 
-`main.blood` in the package root is the runnable example. It loads an
+`main.blood` in this directory is the runnable example. It loads an
 English and an Indonesian JSON catalog, then prints a greeting in both
 locales, pluralized cart lines, a message served through the fallback
 chain, currency and number formatting, long dates, a Unix timestamp,

@@ -5,6 +5,76 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Differential review round 2: `placeholders` scans exactly like
+  `interpolate`, so a nested placeholder inside an invalid brace
+  group (`{x {secret}}`) is reported instead of letting
+  `placeholders_match` approve a translation that substitutes a
+  parameter the source never had; `normalize_locale` rejects
+  non-BCP-47 tags (`../../etc`, control characters, digit
+  languages, overlong subtags) to `""`, catalogs for invalid
+  locales load nothing, and `set_default` keeps the previous
+  default; the str-returning currency formatters render an
+  invalid code as `???` instead of echoing caller text;
+  reloading a catalog where a message is now only obsolete evicts
+  the stale translation (a live entry in the same catalog still
+  wins), `has_key` ignores obsolete-only entries, and fuzzy flag
+  case variants stay fuzzy; MO rejects a multi-form header entry,
+  a declared hash table pointing outside the file, and empty
+  strings pointing into the header or tables.
+- Differential parser hardening: JSON empty key segments
+  (`.a`, `a.`, `a..b`) are errors and claimed flattening paths are
+  capped in count and summed length; plural expressions read C
+  octal literals, cap nesting depth, and reject repeated
+  `nplurals=`/`plural=` keys; PO rejects plain/indexed `msgstr`
+  spelling mismatches, `msgstr[n]` gaps, live/obsolete line mixing,
+  and duplicate header fields (case variants included), with the
+  entry budget enforced as entries arrive; `parse_po_bytes` takes
+  the charset only from the header entry, `charset = "..."` spacing
+  and quoting are recognized, duplicate charset parameters and
+  US-ASCII catalogs carrying high bytes are rejected, and
+  `to_mo`/`to_po` rewrite the header charset to the UTF-8 they
+  emit so Latin-1 catalogs round-trip.
+- Plural correctness against CLDR: hr/sr/bs and lv fractional counts
+  read the CLDR f/v operands (sr 1.1 is `one`, lv 1.11 is `zero`),
+  pt-PT has its own rule instead of folding into pt, vi follows
+  CLDR 49 (`one` below 1 and at 1), es/it/ca gain exact-million
+  `many`, and `plural_category_decimal` reads representation-exact
+  decimal text (en "1.0" is `other`, lv "0.110" is `other`).
+  `Translator.plural` now picks the category and `{count}` format
+  from the serving catalog's locale, `plural_decimal` selects
+  fractional messages, and `plural_categories` lists a rule's forms.
+- MO amplification cap: summed original+translation lengths are
+  budgeted (`MAX_MO_STRING_BYTES`) before any copy, entry counts
+  are capped (`MAX_CATALOG_ENTRIES`), originals must be strictly
+  ascending, tables/strings must not overlap the header or tables,
+  and excess NUL-separated forms are rejected before splitting.
+- Parser hardening: JSON catalogs get byte/entry/nesting budgets,
+  strict literal grammar, duplicate/collision/empty-segment errors,
+  BOM acceptance, and orphan-surrogate handling; `catalog_to_json`
+  escapes every control character. PO rejects unknown escapes,
+  out-of-range octal, a second or late header, and msgid_plural
+  after msgstr; NUL/EOT bytes in msgid/context/forms are rejected.
+  Plural-Forms arithmetic saturates instead of trapping on overflow.
+- Interpolation is linear on unmatched braces with bounded names
+  and capped expansion; `interpolate_html`, `placeholders`, and
+  `placeholders_match` added. `gettext_with`/`ngettext_with`
+  interpolate with `{count}` formatted for the serving locale.
+- Merge consistency: reloading a gettext catalog with a message
+  fuzzy/untranslated removes its stale plain copy, so `translate`
+  and `gettext` agree; gettext-only locales are visible to
+  `locales`/`has_key`/`has_exact`/`to_json`. Duplicate-check,
+  catalog merge, and `to_mo` sorting are no longer quadratic.
+- Negotiation: legacy aliases canonicalize (in/iw/mo/tl/sh),
+  extension subtags stay lowercase, likely-script hints prefer
+  zh-Hant for zh-TW and a Latin-American catalog for es-419,
+  wildcard wishes resolve, header entries are capped, and
+  `negotiate_accept_language_opt` returns `Option`.
+- Checked formatting: `format_date_checked`,
+  `format_date_long_checked`, `format_time_checked`,
+  `format_number_checked`, `format_unix_datetime_utc`,
+  `supported_date_locales`, zero-decimal currency list completed
+  against CLDR, ISO years zero-padded, `remove_entry` added.
+
 - Accept-Language negotiation treats `q=0` as an explicit rejection:
   a covered locale is never selected through a broader range, `*`,
   or the default; the most specific covering range decides, a

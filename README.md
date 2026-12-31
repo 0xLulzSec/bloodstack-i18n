@@ -9,11 +9,9 @@ locales). No FFI and no dependencies — one package.
 
 ## Install
 
-```bash
-blood pkg add github:0xLulzSec/bloodstack-i18n@v0.2.0 --name bloodstack_i18n
-```
-
-Or vendor the package and add it as a path dependency in `package.blood`.
+Vendor the package and add it as a path dependency in `package.blood`
+(see `examples/package.blood`). No registry release is published yet,
+so there is no installable version tag to pin.
 
 ## Quick start
 
@@ -35,7 +33,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 ```
 
 Inside this package the `bloodstack_i18n.` prefix can be dropped, as in
-`main.blood`.
+`examples/main.blood`.
 
 ## Catalogs
 
@@ -58,8 +56,21 @@ arrays flatten into dot keys, so the file in `locales/en.json`:
 gives the keys `hello`, `cart.items.one`, `cart.items.other`, and
 `only_en`. String escapes (`\n`, `\"`, `\\`, `\uXXXX`, surrogate pairs)
 are decoded. Number, boolean, and null leaves carry no message text and
-are skipped. Malformed JSON returns `Result.Err` with a position, never
-a panic.
+are validated against the JSON grammar and skipped; they never delete
+an earlier entry (`remove_entry` does that explicitly). Duplicate
+keys, flattening collisions (`{"a.b": ...}` against `{"a": {"b":
+...}}`), empty key segments, and raw control characters in strings
+are errors. Malformed JSON returns `Result.Err` with a position,
+never a panic. Catalog input is budgeted: at most
+`MAX_CATALOG_BYTES` (16 MiB) and `MAX_CATALOG_ENTRIES` (262144)
+entries, nesting at most 128 levels, and claimed flattening paths
+capped in count and summed length so skipped literals or long
+nested keys cannot amplify path strings past the budgets — the
+same budgets bound PO and MO input, and MO additionally caps the
+summed original+translation
+lengths at `MAX_MO_STRING_BYTES` before copying, so tables pointing
+many entries at one shared string cannot amplify a small file into
+gigabytes of decoded text.
 
 Ways to load messages:
 
@@ -106,17 +117,25 @@ entries. Fuzzy, obsolete, and untranslated entries stay in the parsed
 catalog for inspection but never serve a lookup, matching what a
 compiled MO catalog contains; an obsolete entry never shadows a live
 entry with the same msgid. Duplicate live entries, a repeated
-`msgstr`, and more plural forms than the header declares are errors,
-as with msgfmt. Malformed input returns `Result.Err` with a line
-number, never a panic. Header keys are matched case-insensitively.
+`msgstr`, a plain `msgstr` on a plural entry (or `msgstr[n]` on a
+singular one), a gap in the `msgstr[n]` indices, live and `#~`
+obsolete lines mixed in one entry, and more plural forms than the
+header declares are errors, as with msgfmt. Malformed input returns
+`Result.Err` with a line number, never a panic. Header keys are
+matched case-insensitively, and a repeated header field — exact or
+differing only in case — is an error rather than a silent override.
 PO text passed as a Blood `str` is UTF-8; `parse_po_bytes` /
-`t.add_po_bytes` accept raw bytes and transcode the declared
-charset (UTF-8, US-ASCII, ISO-8859-1, or windows-1252), and MO
-catalogs are decoded with their declared charset the same way. A
-header naming any other charset is rejected with an error.
-`catalog.to_po()` writes a catalog back out as PO text (comments,
-references, flags, previous records, and obsolete entries included)
-that parses back to the same lookups.
+`t.add_po_bytes` accept raw bytes and transcode the charset declared
+in the header entry (UTF-8, US-ASCII, ISO-8859-1, or windows-1252;
+a `charset=` mention in a comment or message does not count), and
+MO catalogs are decoded with their declared charset the same way.
+A header naming any other charset, declaring US-ASCII while
+carrying high bytes, or declaring two charsets is rejected with an
+error. `catalog.to_po()` writes a catalog back out as PO text
+(comments, references, flags, previous records, and obsolete
+entries included) that parses back to the same lookups; both
+writers emit UTF-8 and rewrite the header charset to match, so a
+Latin-1 catalog round-trips instead of mojibaking.
 
 The MO reader accepts little- and big-endian files, validates the
 magic number, revision, string tables, and NUL terminators, and
@@ -132,6 +151,8 @@ untranslated entries left out.
 | `t.add_po(locale, text)` / `t.add_mo(locale, bytes)` | Merge into a translator; entry count |
 | `t.add_gettext_catalog(locale, catalog)` | Merge an already-parsed catalog |
 | `t.gettext(locale, msgid)` | Message, or the msgid itself |
+| `t.gettext_with(locale, msgid, params)` | Message with interpolation |
+| `t.ngettext_with(locale, singular, plural, n, params)` | Plural form interpolated, `{count}` formatted for the serving locale |
 | `t.pgettext(locale, context, msgid)` | Context-scoped lookup |
 | `t.ngettext(locale, singular, plural, n)` | Plural form chosen by the header rule |
 | `t.npgettext(locale, context, singular, plural, n)` | Context plus plural |
@@ -159,8 +180,11 @@ The header expression is evaluated as written — the C subset used in
 `Plural-Forms`: `n`, integer literals, parentheses, unary `!`, `-`,
 `+`, and `~`, `*` `/` `%`, `+` `-`, `<<` `>>`, comparisons, bitwise
 `&` `^` `|`, `&&`, `||`, and `?:`, with C precedence.
-Division and remainder by zero yield 0, and the result is clamped
-into `0..nplurals-1`. A catalog with no `Plural-Forms` header uses
+Integer literals follow C: a leading `0` is octal (`010` is 8,
+`08` is malformed). Nesting of parentheses, unary operators, and
+ternary branches is capped, and a repeated `nplurals=`/`plural=`
+key is an error. Division and remainder by zero yield 0, and the
+result is clamped into `0..nplurals-1`. A catalog with no `Plural-Forms` header uses
 the gettext default, `nplurals=2; plural=(n != 1)`. The pieces are
 also available on their own: `parse_plural_forms(value)`,
 `PluralForms.index(n)`, and `eval_plural_expression(expr, n)`.
@@ -210,42 +234,66 @@ Three placeholder spellings fill from a `Map<str, str>`:
 Hello, {name}!        Hello, {{ name }}!        Hello, %{name}!
 ```
 
-A placeholder with no matching param stays as written. `\{` and `\}`
-produce literal braces. The standalone form is
-`interpolate(text, params)`; build params with `params()` and `insert`.
+A placeholder with no matching param stays as written, and a
+substituted value is never rescanned. `\{` and `\}` produce literal
+braces. The standalone form is `interpolate(text, params)`; build
+params with `params()` and `insert`. `interpolate_html` additionally
+HTML-escapes parameter values (the template stays trusted markup) —
+plain `interpolate` does not escape and is not HTML-safe.
+`placeholders(text)` lists referenced names and
+`placeholders_match(source, translation)` checks a translation
+references exactly the source's set. This is simple placeholder
+interpolation, not ICU MessageFormat: there is no `select`/`plural`
+message syntax, quoting, or typed argument formatting.
 
 ## Plurals
 
 Catalog keys carry a category suffix — `cart.items.one`,
-`cart.items.other` — and `t.plural(locale, key, count, params)` picks
-the category from the locale's rules, then walks the fallback chain
-trying `<key>.<category>`, `<key>.other`, and finally the bare `<key>`
-at each step. `{count}` is filled automatically with the locale-formatted
-count unless params already hold a `count`.
+`cart.items.other` — and `t.plural(locale, key, count, params)` walks
+the fallback chain; at each step the category comes from the rules
+of the locale whose catalog is being tried (the message locale, not
+the requested one), trying `<key>.<category>`, `<key>.other`, and
+finally the bare `<key>`. A less specific form in a preferred locale
+therefore beats an exact category further down the chain. `{count}`
+is filled automatically, formatted for the serving locale, unless
+params already hold a `count`. `t.plural_decimal(locale, key, "1.5",
+params)` does the same for fractional or representation-sensitive
+counts given as decimal text.
 
 Categories are `zero`, `one`, `two`, `few`, `many`, and `other`:
 
 | Locale | Rule |
 |---|---|
-| `id`, `ms`, `ja`, `zh`, `ko`, `th`, `vi`, `lo`, `km`, `my` | `other` for every count |
+| `id`, `ms`, `ja`, `zh`, `ko`, `th`, `lo`, `km`, `my` | `other` for every count |
+| `vi` | `one` below 1 and at exactly 1 (CLDR 49), else `other` |
 | `en` and the generic rule | `one` for exactly 1, else `other` |
 | `fr`, `pt` | `one` below 2, `many` for exact millions, else `other` |
+| `pt-PT`, `es`, `it`, `ca` | `one` at exactly 1, `many` for exact millions, else `other` |
 | `ru`, `uk`, `be`, `pl` | `one` / `few` / `many` by last digits |
-| `hr`, `sr`, `bs` | `one` / `few` by last digits, else `other` |
+| `hr`, `sr`, `bs` | `one` / `few` by last digits (fraction digits for decimals), else `other` |
 | `cs`, `sk` | `one` / `few`; fractional counts are `many` |
 | `ro` | `one` / `few` (fractional counts are `few`) / `other` |
 | `lt` | `one` / `few` by last digits; fractional counts are `many` |
-| `lv` | `zero` / `one` by last digits, else `other` |
+| `lv` | `zero` / `one` by last digits (fraction digits for decimals), else `other` |
 | `ar` | `zero` / `one` / `two` / `few` / `many` / `other` |
 | `ga`, `cy` | `one` / `two` / `few` / `many` (and `zero` for `cy`) |
 
 Indonesian therefore needs only the `other` form, while English needs
 `one` and `other`. The rules follow the CLDR cardinal rules for every
-language in the table, fractional counts included, and the test suite
-carries vectors for each one. `plural_category(locale, count)` reads
-its integer count exactly, with no float in between, so counts past
-2^53 keep their true last digits; `plural_category_f(locale, value)`
-takes a float count. Negative counts read by absolute value.
+language in the table, fractional counts included (`vi` per CLDR 49),
+and the test suite carries vectors for each one.
+`plural_category(locale, count)` reads its integer count exactly,
+with no float in between, so counts past 2^53 keep their true last
+digits. Categories can depend on the visible representation, not
+only the value — English `1.0` is `other`, Latvian `0.11` is `zero`
+but `0.110` is `other` — so `plural_category_decimal(locale, "1.0")`
+reads decimal text exactly and returns `Result`; the float form
+`plural_category_f(locale, value)` sees only the value and its
+shortest spelling, so it cannot tell `1` from `1.0`.
+`plural_categories(locale)` lists the categories a rule can produce.
+Negative counts read by absolute value. Languages outside the table
+use the generic one/other rule — a compatibility fallback, not a
+CLDR claim for those languages.
 
 ## Number, percent, and currency formatting
 
@@ -390,8 +438,8 @@ directly as `Vec<str>`.
 
 ## Example
 
-`blood run` executes `main.blood`, which loads English and Indonesian
-catalogs and prints:
+`cd examples && blood run` executes `examples/main.blood`, which loads
+English and Indonesian catalogs and prints:
 
 ```text
 Halo, Ana!
@@ -431,14 +479,24 @@ gettext fixtures live in `fixtures/`.
 - `catalog.to_mo()` writes no hash table (readers do not need one)
   and `catalog.to_po()` writes one-line strings without wrapping.
 - Locale negotiation ranks related tags by closeness, script
-  subtags included, but it does not infer likely subtags: a bare
-  `zh` wish takes the first available `zh` catalog in list order.
+  subtags included, with likely-script hints for the common traps
+  (`zh-TW` prefers `zh-Hant`, `zh-CN` prefers `zh-Hans`, `es-419`
+  prefers a Latin-American catalog over `es-ES`), but it is not a
+  full likely-subtags database: a bare `zh` wish takes the first
+  available `zh` catalog in list order. It is a closeness ranking,
+  not RFC 4647 lookup.
+- Interpolation is simple `{name}` substitution (plus the `{{ name }}`
+  and `%{name}` spellings); there is no ICU MessageFormat, ordinal
+  plural, collation, or transliteration support.
+- Plural rules are hand-maintained per language in the table above
+  with test vectors, not generated from a pinned CLDR data file;
+  `vi` follows CLDR 49, the rest are cross-checked against ICU.
 
 ## Development
 
 ```bash
 blood check
-blood test    # 64 tests, including deterministic PO/MO/plural
+blood test --release    # 103 tests, including deterministic PO/MO/plural
               # parser fuzz and catalog/expression budget caps
               # (fuzz_tests.blood)
 cd examples && blood run     # example program
