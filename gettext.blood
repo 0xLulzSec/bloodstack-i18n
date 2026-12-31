@@ -19,6 +19,96 @@ pub const MAX_PLURAL_EXPRESSION_BYTES: u64 = 1024
 pub const MAX_CATALOG_ENTRIES: u64 = 262144
 pub const MAX_MO_STRING_BYTES: u64 = 16777216
 
+// ParseLimits (lower-only): one shared limits value for
+// JSON/PO/MO catalog parsing. Defaults equal the hard caps
+// above; a caller may only tighten them, never raise them past
+// the hard caps, so untrusted catalogs cannot be granted a
+// larger budget by configuration. validate() rejects zero and
+// over-cap fields. The plain parse_* entry points run with
+// default_parse_limits(), so their budgets are the hard caps.
+// Wiring, per format: max_input_bytes is refused before
+// parsing; max_entries is enforced as entries arrive (JSON
+// string leaves, PO entries as flushed, MO header count with
+// its one header allowance); max_string_bytes bounds each
+// decoded catalog string (JSON key or value, PO field after
+// continuation joining, MO raw original/translation before it
+// is copied); max_decoded_bytes bounds the aggregate decoded
+// catalog strings (JSON keys+values, PO string fields, MO
+// summed raw string lengths before copying, rechecked on the
+// decoded fields -- a shared-string MO cannot amplify a small
+// input past it); max_depth bounds JSON nesting (PO and MO
+// are flat formats with no nesting to bound). PO comments and
+// references are bounded by max_input_bytes, not counted as
+// decoded strings; parse_po_bytes transcoding is likewise
+// bounded by the input limit.
+pub struct ParseLimits {
+    max_input_bytes: u64
+    max_entries: u64
+    max_decoded_bytes: u64
+    max_string_bytes: u64
+    max_depth: u64
+}
+
+pub fn default_parse_limits() -> ParseLimits {
+    ParseLimits {
+        max_input_bytes: MAX_CATALOG_BYTES,
+        max_entries: MAX_CATALOG_ENTRIES,
+        max_decoded_bytes: MAX_MO_STRING_BYTES,
+        max_string_bytes: MAX_MO_STRING_BYTES,
+        max_depth: 128,
+    }
+}
+
+pub fn ParseLimits.validate(limits: ParseLimits) -> Result<u64, str> {
+    if limits.max_input_bytes == 0 ||
+        limits.max_input_bytes > MAX_CATALOG_BYTES ||
+        limits.max_entries == 0 ||
+        limits.max_entries > MAX_CATALOG_ENTRIES ||
+        limits.max_decoded_bytes == 0 ||
+        limits.max_decoded_bytes > MAX_MO_STRING_BYTES ||
+        limits.max_string_bytes == 0 ||
+        limits.max_string_bytes > MAX_MO_STRING_BYTES ||
+        limits.max_depth == 0 || limits.max_depth > 128 {
+        return .Err("parse limits must be non-zero and no larger than the hard catalog caps".clone())
+    }
+    .Ok(0)
+}
+
+pub fn ParseLimits.check_input(limits: ParseLimits, input_bytes: u64) -> Result<u64, str> {
+    let valid = limits.validate()
+    if valid is .Err(msg) { return .Err(msg.clone()) }
+    if input_bytes > limits.max_input_bytes {
+        return .Err("catalog exceeds ${limits.max_input_bytes} byte parse limit budget")
+    }
+    .Ok(0)
+}
+
+pub fn ParseLimits.check_entries(limits: ParseLimits, entries: u64) -> Result<u64, str> {
+    if entries > limits.max_entries {
+        return .Err("catalog exceeds ${limits.max_entries} entry parse limit budget")
+    }
+    .Ok(0)
+}
+
+pub fn ParseLimits.check_string(limits: ParseLimits, string_bytes: u64) -> Result<u64, str> {
+    if string_bytes > limits.max_string_bytes {
+        return .Err("catalog string exceeds ${limits.max_string_bytes} byte parse limit budget")
+    }
+    .Ok(0)
+}
+
+// Add one decoded chunk to a running aggregate, refusing past
+// max_decoded_bytes. Callers keep current <= the limit, so the
+// subtraction cannot underflow.
+fn parse_limits_add_decoded(
+    limits: ParseLimits, current: u64, chunk: u64,
+) -> Result<u64, str> {
+    if chunk > limits.max_decoded_bytes - current {
+        return .Err("catalog decoded strings exceed ${limits.max_decoded_bytes} byte parse limit budget")
+    }
+    .Ok(current + chunk)
+}
+
 // ---------- plural forms ----------
 
 pub struct PluralForms {
@@ -737,7 +827,7 @@ fn parse_header_block(text: str, mut header: Map<str, str>) -> Result<u64, str> 
 }
 
 fn catalog_from_parts(
-    header: Map<str, str>, entries: Vec<PoEntry>,
+    header: Map<str, str>, entries: Vec<PoEntry>, limits: ParseLimits,
 ) -> Result<PoCatalog, str> {
     let plurals = default_plural_forms()
     let declared = header_lookup(header, "Plural-Forms")
@@ -768,8 +858,34 @@ fn catalog_from_parts(
     if charset_params > 1 {
         return .Err("duplicate charset parameter in Content-Type header")
     }
-    if entries.len() > MAX_CATALOG_ENTRIES {
-        return .Err("catalog exceeds ${MAX_CATALOG_ENTRIES} entry budget")
+    if entries.len() > limits.max_entries {
+        return .Err("catalog exceeds ${limits.max_entries} entry parse limit budget")
+    }
+    // Exact decoded-string accounting on the finished fields:
+    // for MO this catches charset expansion past the raw
+    // aggregate checked before copying; for PO it rechecks the
+    // builder's incremental accounting on the same fields.
+    let decoded_texts = Vec.new<str>()
+    header.for_each({ k, v =>
+        decoded_texts.push(k.clone())
+        decoded_texts.push(v.clone())
+    })
+    for e in entries {
+        decoded_texts.push(e.context.clone())
+        decoded_texts.push(e.msgid.clone())
+        decoded_texts.push(e.msgid_plural.clone())
+        decoded_texts.push(e.previous_context.clone())
+        decoded_texts.push(e.previous_id.clone())
+        decoded_texts.push(e.previous_plural.clone())
+        for form in e.forms { decoded_texts.push(form.clone()) }
+    }
+    let decoded_bytes: u64 = 0
+    for text in decoded_texts {
+        let string_checked = limits.check_string(text.len())
+        if string_checked is .Err(msg) { return .Err(msg.clone()) }
+        let added = parse_limits_add_decoded(limits, decoded_bytes, text.len())
+        if added is .Err(msg) { return .Err(msg.clone()) }
+        decoded_bytes = match added { .Ok(v) => v, .Err(_) => decoded_bytes }
     }
     // Duplicate live entries and impossible plural form counts are
     // errors, matching msgfmt. Obsolete entries may repeat a msgid.
@@ -964,9 +1080,13 @@ struct PoBuilder {
     // 4 form, 5 previous context, 6 previous id, 7 previous plural.
     target: u64
     target_index: u64
+    limits: ParseLimits
+    // Aggregate decoded string-field bytes accounted so far;
+    // survives po_reset_current, which only clears one entry.
+    decoded_bytes: u64
 }
 
-fn po_builder_new() -> PoBuilder {
+fn po_builder_new(limits: ParseLimits) -> PoBuilder {
     PoBuilder {
         header: Map.new<str, str>(),
         header_seen: false,
@@ -994,7 +1114,36 @@ fn po_builder_new() -> PoBuilder {
         forms_seen: Vec.new<u64>(),
         target: 0,
         target_index: 0,
+        limits: limits.clone(),
+        decoded_bytes: 0,
     }
+}
+
+// Account one decoded chunk landing in a field whose joined
+// length is now field_len: the joined field must fit
+// max_string_bytes (continuation chunks may not sneak a long
+// field past it in pieces) and the aggregate must fit
+// max_decoded_bytes.
+fn po_account_field(
+    mut b: PoBuilder, chunk: u64, field_len: u64,
+) -> Result<u64, str> {
+    let string_checked = b.limits.check_string(field_len)
+    if string_checked is .Err(msg) { return .Err(msg.clone()) }
+    let added = parse_limits_add_decoded(b.limits, b.decoded_bytes, chunk)
+    if added is .Err(msg) { return .Err(msg.clone()) }
+    b.decoded_bytes = match added { .Ok(v) => v, .Err(_) => b.decoded_bytes }
+    .Ok(0)
+}
+
+fn po_current_field_len(b: PoBuilder) -> u64 {
+    if b.target == 1 { return b.context.len() }
+    if b.target == 2 { return b.msgid.len() }
+    if b.target == 3 { return b.msgid_plural.len() }
+    if b.target == 4 { return b.forms[b.target_index].len() }
+    if b.target == 5 { return b.previous_context.len() }
+    if b.target == 6 { return b.previous_id.len() }
+    if b.target == 7 { return b.previous_plural.len() }
+    0
 }
 
 fn po_reset_current(mut b: PoBuilder) {
@@ -1079,8 +1228,8 @@ fn po_flush(mut b: PoBuilder, line_no: u64) -> Result<u64, str> {
         })
         // Enforce the entry budget as entries arrive, not after a
         // 16 MiB file has built three times the allowed entries.
-        if b.entries.len() > MAX_CATALOG_ENTRIES {
-            return .Err("catalog exceeds ${MAX_CATALOG_ENTRIES} entry budget")
+        if b.entries.len() > b.limits.max_entries {
+            return .Err("catalog exceeds ${b.limits.max_entries} entry parse limit budget")
         }
     }
     po_reset_current(mut b)
@@ -1116,7 +1265,7 @@ fn po_append(mut b: PoBuilder, value: str, line_no: u64) -> Result<u64, str> {
     } else {
         return .Err("string continuation without a directive at line ${line_no}")
     }
-    .Ok(1)
+    po_account_field(mut b, value.len(), po_current_field_len(b))
 }
 
 // Parse PO catalog text. Handles the header entry, msgctxt,
@@ -1125,16 +1274,19 @@ fn po_append(mut b: PoBuilder, value: str, line_no: u64) -> Result<u64, str> {
 // header entry feeds PoCatalog.header and the plural rule instead
 // of appearing in entries.
 pub fn parse_po(text: str) -> Result<PoCatalog, str> {
-    if text.len() > MAX_CATALOG_BYTES {
-        return .Err("PO catalog exceeds ${MAX_CATALOG_BYTES} byte budget")
-    }
+    parse_po_with_limits(text, default_parse_limits())
+}
+
+pub fn parse_po_with_limits(text: str, limits: ParseLimits) -> Result<PoCatalog, str> {
+    let checked = limits.check_input(text.len())
+    if checked is .Err(msg) { return .Err(msg.clone()) }
     let src = text.clone()
     // Strip a UTF-8 byte order mark.
     if src.len() >= 3 && src.byte(0) == 239 && src.byte(1) == 187 &&
         src.byte(2) == 191 {
         src = src[3..src.len()].clone()
     }
-    let b = po_builder_new()
+    let b = po_builder_new(limits)
     let line_no: u64 = 0
     for raw_line in src.split("
 ") {
@@ -1154,7 +1306,7 @@ pub fn parse_po(text: str) -> Result<PoCatalog, str> {
             // form (#~|) after an obsolete entry.
             let rest = directive[if directive.starts_with("#~|") { 3 } else { 2 }..directive.len()].trim()
             if rest.is_empty() { continue }
-            if b.has_msgid && b.has_msgstr && !directive.starts_with("#~|") {
+            if b.has_msgid && b.has_msgstr {
                 let flushed = po_flush(mut b, line_no)
                 if flushed is .Err(msg) { return .Err(msg.clone()) }
                 po_reset_current(mut b)
@@ -1213,6 +1365,12 @@ pub fn parse_po(text: str) -> Result<PoCatalog, str> {
             // obsolete marking as the entry: a plain continuation
             // must not extend an obsolete msgid, and a #~
             // continuation must not extend a live one.
+            if b.target >= 5 {
+                // A plain (or #~) continuation after a #| previous
+                // line would silently extend the previous string
+                // instead of the active entry field.
+                return .Err("string continuation without a directive at line ${line_no}")
+            }
             if b.target >= 1 && b.target <= 4 &&
                 obsolete_line != b.obsolete {
                 return .Err("obsolete and live lines mixed in one entry at line ${line_no}")
@@ -1289,11 +1447,11 @@ pub fn parse_po(text: str) -> Result<PoCatalog, str> {
             if b.has_context {
                 return .Err("duplicate msgctxt at line ${line_no}")
             }
-            b.context = value
+            b.context = value.clone()
             b.has_context = true
             b.target = 1
         } else if keyword == "msgid" {
-            b.msgid = value
+            b.msgid = value.clone()
             b.has_msgid = true
             b.target = 2
         } else if keyword == "msgid_plural" {
@@ -1306,7 +1464,7 @@ pub fn parse_po(text: str) -> Result<PoCatalog, str> {
             if b.has_plural {
                 return .Err("duplicate msgid_plural at line ${line_no}")
             }
-            b.msgid_plural = value
+            b.msgid_plural = value.clone()
             b.has_plural = true
             b.target = 3
         } else {
@@ -1326,18 +1484,26 @@ pub fn parse_po(text: str) -> Result<PoCatalog, str> {
                 return .Err("duplicate msgstr[${form_index}] at line ${line_no}")
             }
             b.forms_seen.push(form_index)
-            po_set_form(mut b, form_index, value)
+            po_set_form(mut b, form_index, value.clone())
         }
+        let accounted = po_account_field(mut b, value.len(), po_current_field_len(b))
+        if accounted is .Err(msg) { return .Err(msg.clone()) }
     }
     let flushed = po_flush(mut b, line_no)
     if flushed is .Err(msg) { return .Err(msg.clone()) }
-    catalog_from_parts(b.header, b.entries)
+    catalog_from_parts(b.header, b.entries, limits)
 }
 
 // One #| previous-untranslated line: msgctxt, msgid, msgid_plural,
 // or a string continuation of one of those.
 fn po_previous_line(mut b: PoBuilder, rest: str, line_no: u64) -> Result<u64, str> {
     if rest.starts_with("\"") {
+        // A #| continuation extends only a previous-entry field.
+        // Without this check, a #| continuation after a live
+        // msgid/msgstr appended to the active entry itself.
+        if b.target < 5 || b.target > 7 {
+            return .Err("previous-entry continuation without a previous directive at line ${line_no}")
+        }
         let parsed = po_string_literal(rest, line_no)
         if parsed is .Err(msg) { return .Err(msg.clone()) }
         let value = match parsed { .Ok(v) => v, .Err(_) => "".clone() }
@@ -1363,20 +1529,35 @@ fn po_previous_line(mut b: PoBuilder, rest: str, line_no: u64) -> Result<u64, st
     let parsed = po_string_literal(tail, line_no)
     if parsed is .Err(msg) { return .Err(msg.clone()) }
     let value = match parsed { .Ok(v) => v, .Err(_) => "".clone() }
+    // A second #| record for the same entry must not overwrite
+    // the first: two previous entries claiming one translation,
+    // with either picked silently, corrupts the entry.
     if keyword == "msgctxt" {
-        b.previous_context = value
+        if b.has_previous_context {
+            return .Err("duplicate previous msgctxt at line ${line_no}")
+        }
+        b.previous_context = value.clone()
         b.has_previous_context = true
         b.target = 5
     } else if keyword == "msgid" {
-        b.previous_id = value
+        if b.has_previous_id {
+            return .Err("duplicate previous msgid at line ${line_no}")
+        }
+        b.previous_id = value.clone()
         b.has_previous_id = true
         b.target = 6
     } else {
-        b.previous_plural = value
+        if !b.has_previous_id {
+            return .Err("previous msgid_plural without previous msgid at line ${line_no}")
+        }
+        if b.has_previous_plural {
+            return .Err("duplicate previous msgid_plural at line ${line_no}")
+        }
+        b.previous_plural = value.clone()
         b.has_previous_plural = true
         b.target = 7
     }
-    .Ok(1)
+    po_account_field(mut b, value.len(), po_current_field_len(b))
 }
 
 // ---------- MO binary catalogs ----------
@@ -1561,9 +1742,12 @@ fn po_header_charset(probe: str) -> str {
 // Parse PO catalog bytes, transcoding from the charset named in the
 // header (UTF-8, ISO-8859-1, or windows-1252) before parsing.
 pub fn parse_po_bytes(bytes: Vec<u8>) -> Result<PoCatalog, str> {
-    if bytes.len() > MAX_CATALOG_BYTES {
-        return .Err("PO catalog exceeds ${MAX_CATALOG_BYTES} byte budget")
-    }
+    parse_po_bytes_with_limits(bytes, default_parse_limits())
+}
+
+pub fn parse_po_bytes_with_limits(bytes: Vec<u8>, limits: ParseLimits) -> Result<PoCatalog, str> {
+    let checked = limits.check_input(bytes.len())
+    if checked is .Err(msg) { return .Err(msg.clone()) }
     // The header is ASCII in every supported charset, so a Latin-1
     // reading is enough to find the declared charset.
     let probe_r = decode_catalog_bytes(bytes, "iso-8859-1")
@@ -1572,7 +1756,7 @@ pub fn parse_po_bytes(bytes: Vec<u8>) -> Result<PoCatalog, str> {
     let charset = po_header_charset(probe)
     let decoded = decode_catalog_bytes(bytes, charset)
     if decoded is .Err(msg) { return .Err(msg.clone()) }
-    parse_po(match decoded { .Ok(v) => v, .Err(_) => "".clone() })
+    parse_po_with_limits(match decoded { .Ok(v) => v, .Err(_) => "".clone() }, limits)
 }
 
 fn context_separator() -> str {
@@ -1585,9 +1769,12 @@ fn context_separator() -> str {
 // in the original string as "context\x04msgid" and plural originals
 // and translations are NUL-separated, per the MO format.
 pub fn parse_mo(bytes: Vec<u8>) -> Result<PoCatalog, str> {
-    if bytes.len() > MAX_CATALOG_BYTES {
-        return .Err("MO catalog exceeds ${MAX_CATALOG_BYTES} byte budget")
-    }
+    parse_mo_with_limits(bytes, default_parse_limits())
+}
+
+pub fn parse_mo_with_limits(bytes: Vec<u8>, limits: ParseLimits) -> Result<PoCatalog, str> {
+    let checked = limits.check_input(bytes.len())
+    if checked is .Err(msg) { return .Err(msg.clone()) }
     if bytes.len() < 28 {
         return .Err("MO catalog is shorter than its 28-byte header".clone())
     }
@@ -1607,8 +1794,8 @@ pub fn parse_mo(bytes: Vec<u8>) -> Result<PoCatalog, str> {
     let translations_at = mo_u32(bytes, 16, little_endian)
     let hash_size = mo_u32(bytes, 20, little_endian)
     let hash_at = mo_u32(bytes, 24, little_endian)
-    if count > MAX_CATALOG_ENTRIES + 1 {
-        return .Err("MO catalog exceeds ${MAX_CATALOG_ENTRIES} entry budget")
+    if count > limits.max_entries + 1 {
+        return .Err("MO catalog exceeds ${limits.max_entries} entry parse limit budget")
     }
     if originals_at + count * 8 > bytes.len() ||
         translations_at + count * 8 > bytes.len() {
@@ -1647,9 +1834,13 @@ pub fn parse_mo(bytes: Vec<u8>) -> Result<PoCatalog, str> {
         // Amplification guard, checked before any copy: tables may
         // point every entry at one shared string region, so the
         // summed lengths — not the file size — bound the copies.
-        if o_len > MAX_MO_STRING_BYTES - string_bytes ||
-            t_len > MAX_MO_STRING_BYTES - string_bytes - o_len {
-            return .Err("MO string data exceeds ${MAX_MO_STRING_BYTES} byte budget")
+        if o_len > limits.max_string_bytes ||
+            t_len > limits.max_string_bytes {
+            return .Err("MO string exceeds ${limits.max_string_bytes} byte parse limit budget")
+        }
+        if o_len > limits.max_decoded_bytes - string_bytes ||
+            t_len > limits.max_decoded_bytes - string_bytes - o_len {
+            return .Err("MO string data exceeds ${limits.max_decoded_bytes} byte decoded parse limit budget")
         }
         string_bytes = string_bytes + o_len + t_len
         // Even an empty string must point at the string region:
@@ -1791,7 +1982,7 @@ pub fn parse_mo(bytes: Vec<u8>) -> Result<PoCatalog, str> {
             })
         }
     }
-    catalog_from_parts(header, entries)
+    catalog_from_parts(header, entries, limits)
 }
 
 fn nul_separator() -> str {
@@ -2317,3 +2508,4 @@ pub fn Translator.npgettext(
 ) -> str {
     translator_ngettext(t, locale, true, context, singular, plural, n).0
 }
+

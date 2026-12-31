@@ -120,6 +120,20 @@ pub fn Translator.add_json(mut t: Translator, locale: str, json: str) -> Result<
     .Ok(count)
 }
 
+// add_json under caller-tightened ParseLimits, enforced inside
+// the parser (see gettext.blood for the per-format wiring).
+pub fn Translator.add_json_with_limits(mut t: Translator, locale: str, json: str, limits: ParseLimits) -> Result<u64, str> {
+    if normalize_locale(locale).is_empty() {
+        return .Err("invalid locale".clone())
+    }
+    let parsed = parse_catalog_with_limits(json, limits)
+    if parsed is .Err(msg) { return .Err(msg.clone()) }
+    let entries = match parsed { .Ok(v) => v, .Err(_) => Map.new<str, str>() }
+    let count = entries.len()
+    t.add_catalog(locale, entries)
+    .Ok(count)
+}
+
 // Load a multi-locale JSON bundle: {"en": {...}, "id-ID": {...}},
 // each top-level key a locale and each value that locale's catalog
 // object. Unlike repeated add_json calls, which merge on purpose,
@@ -145,6 +159,8 @@ pub fn Translator.add_locales_json(mut t: Translator, json: str) -> Result<u64, 
         pos: 0,
         seen: Map.new<str, u64>(),
         path_bytes: 0,
+        limits: default_parse_limits(),
+        decoded_bytes: 0,
     }
     p_skip_ws(mut p)
     if p_peek(p) != 123 {
@@ -2322,10 +2338,14 @@ pub fn format_unix_datetime(locale: str, seconds: i64) -> str {
 // ---------- time zones ----------
 //
 // Conversion between Unix seconds (UTC) and wall-clock time in a
-// named zone, with the daylight-saving rules currently in force
-// for each zone below. The rules are applied from 2008-01-01 UTC
-// (the first year every rule here was in force as written) through
-// 9999; instants outside that range, unknown zone names, wall
+// named zone. EXPERIMENTAL, NOT pinned to a tzdata release: the
+// 20 zones below are hand-coded rules (see
+// time_zone_rules_version), extrapolated unchanged from
+// 2008-01-01 UTC through 9999-12-31 UTC. That extrapolation is
+// not knowledge of future law: a legislature changing DST after
+// this code ships makes later years wrong until the table is
+// updated and re-audited. Instants before 2008, unknown zone
+// names (aliases such as Etc/UTC included), wall
 // times that never occur (the spring-forward gap) and wall times
 // that occur twice (the fall-back overlap) are explicit errors,
 // never a silent shift. unix_from_zoned_fold resolves an overlap
@@ -2367,6 +2387,24 @@ pub fn supported_time_zones() -> Vec<str> {
         zones.push(zone.clone())
     }
     zones
+}
+
+// Provenance of the zone table, stated honestly: no tzdata
+// release has been audited against these hand-coded rules, so
+// this must never read as a pin (e.g. "2024a"). A real pin
+// requires a per-zone audit plus transition vectors generated
+// from the pinned tzdata artifact; until then the label stays
+// downgraded and adding a zone is a data change requiring that
+// audit, not a code-only change. The 20-zone list above is
+// frozen by test in this state.
+pub fn time_zone_rules_version() -> str {
+    "unpinned-hand-coded-20-zones-extrapolated-2008-9999".clone()
+}
+
+fn format_utc_offset(offset_seconds: i64) -> str {
+    let sign = if offset_seconds < 0 { "-" } else { "+" }
+    let magnitude = if offset_seconds < 0 { 0 - offset_seconds } else { offset_seconds }
+    "UTC${sign}${pad2((magnitude / 3600).to_u64())}:${pad2(((magnitude % 3600) / 60).to_u64())}"
 }
 
 fn zone_spec(zone: str) -> Option<ZoneSpec> {
@@ -2608,7 +2646,7 @@ pub fn format_unix_datetime_zone(locale: str, seconds: i64, zone: str) -> Result
         .Ok(v) => v,
         .Err(_) => ZonedDateTime { year: 1970, month: 1, day: 1, weekday: 4, hour: 0, minute: 0, second: 0, offset_seconds: 0, abbreviation: "".clone(), is_dst: false },
     }
-    .Ok("${weekday_name(locale, z.weekday, false)}, ${format_date_long(locale, z.year, z.month, z.day)} ${format_time(locale, z.hour, z.minute, z.second)} ${z.abbreviation}")
+    .Ok("${weekday_name(locale, z.weekday, false)}, ${format_date_long(locale, z.year, z.month, z.day)} ${format_time(locale, z.hour, z.minute, z.second)} ${z.abbreviation} (${format_utc_offset(z.offset_seconds)})")
 }
 
 // Wall-clock time in a named zone back to Unix seconds. A wall
@@ -2684,6 +2722,9 @@ struct Parser {
     // at many levels would otherwise expand into far more path
     // text than the catalog byte budget allows.
     path_bytes: u64
+    limits: ParseLimits
+    // Aggregate decoded key+value bytes accounted so far.
+    decoded_bytes: u64
 }
 
 fn p_peek(p: Parser) -> u8 {
@@ -2817,10 +2858,16 @@ fn p_string(mut p: Parser) -> Result<str, str> {
         p.pos = p.pos + 1
     }
     let text = try buf.to_str()
-    match text {
-        .Ok(v) => .Ok(v),
-        .Err(_) => .Err("catalog text is not valid UTF-8".clone()),
+    let value = match text {
+        .Ok(v) => v,
+        .Err(_) => return .Err("catalog text is not valid UTF-8".clone()),
     }
+    let string_checked = p.limits.check_string(value.len())
+    if string_checked is .Err(msg) { return .Err(msg.clone()) }
+    let added = parse_limits_add_decoded(p.limits, p.decoded_bytes, value.len())
+    if added is .Err(msg) { return .Err(msg.clone()) }
+    p.decoded_bytes = match added { .Ok(v) => v, .Err(_) => p.decoded_bytes }
+    .Ok(value)
 }
 
 // Strict JSON literal grammar for skipped non-string leaves:
@@ -2884,8 +2931,8 @@ fn p_claim_path(mut p: Parser, prefix: str) -> Result<u64, str> {
     // every child path, must not expand a budgeted input into
     // unbounded path strings. Twice the entry budget leaves room
     // for a container path per entry.
-    if p.seen.len() >= MAX_CATALOG_ENTRIES * 2 {
-        return .Err("catalog exceeds ${MAX_CATALOG_ENTRIES * 2} claimed-path budget")
+    if p.seen.len() >= p.limits.max_entries * 2 {
+        return .Err("catalog exceeds ${p.limits.max_entries * 2} claimed-path budget")
     }
     p.path_bytes = p.path_bytes + prefix.len()
     if p.path_bytes > MAX_CATALOG_BYTES {
@@ -2896,8 +2943,8 @@ fn p_claim_path(mut p: Parser, prefix: str) -> Result<u64, str> {
 }
 
 fn p_value(mut p: Parser, mut out: Map<str, str>, prefix: str, depth: u64) -> Result<u64, str> {
-    if depth > 128 {
-        return .Err("catalog nesting exceeds 128 levels at ${p.pos}")
+    if depth > p.limits.max_depth {
+        return .Err("catalog nesting exceeds ${p.limits.max_depth} levels at ${p.pos}")
     }
     p_skip_ws(mut p)
     let b = p_peek(p)
@@ -2943,8 +2990,8 @@ fn p_value(mut p: Parser, mut out: Map<str, str>, prefix: str, depth: u64) -> Re
         if r is .Err(msg) { return .Err(msg.clone()) }
         let value = match r { .Ok(v) => v, .Err(_) => "".clone() }
         if prefix.is_empty() { return .Err("catalog root must be an object".clone()) }
-        if out.len() >= MAX_CATALOG_ENTRIES {
-            return .Err("catalog exceeds ${MAX_CATALOG_ENTRIES} entry budget")
+        if out.len() >= p.limits.max_entries {
+            return .Err("catalog exceeds ${p.limits.max_entries} entry parse limit budget")
         }
         out.insert(prefix.clone(), value)
         return .Ok(1)
@@ -3015,15 +3062,18 @@ fn p_object(mut p: Parser, mut out: Map<str, str>, prefix: str, depth: u64) -> R
 // empty key segments, nesting past 128 levels, and input past the
 // catalog byte/entry budgets. A UTF-8 BOM is accepted, as in PO.
 pub fn parse_catalog(json: str) -> Result<Map<str, str>, str> {
-    if json.len() > MAX_CATALOG_BYTES {
-        return .Err("JSON catalog exceeds ${MAX_CATALOG_BYTES} byte budget")
-    }
+    parse_catalog_with_limits(json, default_parse_limits())
+}
+
+pub fn parse_catalog_with_limits(json: str, limits: ParseLimits) -> Result<Map<str, str>, str> {
+    let checked = limits.check_input(json.len())
+    if checked is .Err(msg) { return .Err(msg.clone()) }
     let src = json.clone()
     if src.len() >= 3 && src.byte(0) == 239 && src.byte(1) == 187 &&
         src.byte(2) == 191 {
         src = src[3..src.len()].clone()
     }
-    let p = Parser { src: src, pos: 0, seen: Map.new<str, u64>(), path_bytes: 0 }
+    let p = Parser { src: src, pos: 0, seen: Map.new<str, u64>(), path_bytes: 0, limits: limits.clone(), decoded_bytes: 0 }
     p_skip_ws(mut p)
     if p_peek(p) != 123 {
         return .Err("catalog root must be a JSON object".clone())

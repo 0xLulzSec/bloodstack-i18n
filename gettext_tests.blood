@@ -982,3 +982,36 @@ test "r4 gettext fallback bidi and crafted po output" {
     }
     assert !forms_msg.contains("FAKEFRAG")
 }
+
+test "audit: previous-entry lines cannot corrupt the active entry" {
+    // #| continuation after a live msgid must not extend the msgid.
+    assert parse_po(
+        "msgid \"Hi\"\n#| \" there\"\nmsgstr \"Halo\"\n") is .Err(_)
+    // Plain continuation after a #| line must not extend previous.
+    assert parse_po(
+        "#| msgid \"Old\"\n\" more\"\nmsgid \"Hi\"\nmsgstr \"Halo\"\n") is .Err(_)
+    // Duplicate previous records for one entry are an error.
+    assert parse_po(
+        "#| msgid \"Old\"\n#| msgid \"Older\"\nmsgid \"Hi\"\nmsgstr \"Halo\"\n") is .Err(_)
+    assert parse_po(
+        "#| msgid_plural \"Olds\"\nmsgid \"Hi\"\nmsgstr \"Halo\"\n") is .Err(_)
+    // #~| after a complete obsolete entry belongs to the next
+    // obsolete entry, not the one just finished.
+    let text = "#~ msgid \"Gone\"\n#~ msgstr \"Hilang\"\n#~| msgid \"Older\"\n#~ msgid \"Gone2\"\n#~ msgstr \"Hilang2\"\n"
+    let parsed = parse_po(text)
+    assert parsed is .Ok(_)
+    let catalog = match parsed { .Ok(v) => v, .Err(_) => id_po() }
+    let first = catalog.find("Gone") ?? catalog.entries()[0].clone()
+    assert first.previous_id() is .None
+    let second = catalog.find("Gone2") ?? catalog.entries()[0].clone()
+    assert (second.previous_id() ?? "") == "Older"
+    // #| after a complete live entry (no blank line) likewise.
+    let text2 = "msgid \"A\"\nmsgstr \"1\"\n#| msgid \"OldB\"\nmsgid \"B\"\nmsgstr \"2\"\n"
+    let catalog2 = match parse_po(text2) {
+        .Ok(v) => v, .Err(_) => id_po(),
+    }
+    let a = catalog2.find("A") ?? catalog2.entries()[0].clone()
+    assert a.previous_id() is .None
+    let b = catalog2.find("B") ?? catalog2.entries()[0].clone()
+    assert (b.previous_id() ?? "") == "OldB"
+}

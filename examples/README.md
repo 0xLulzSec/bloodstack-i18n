@@ -1,13 +1,18 @@
 # Example
 
-`main.blood` in this directory is the runnable example. It loads an
+`main.blood` in this directory (`examples/main.blood`) is the
+runnable example; there is no runnable program at the package root,
+whose manifest declares the library (`caps: []`, no entry). This
+directory's `package.blood` declares the example as its own consumer
+package (entry `bloodstack_i18n.main`, caps `[.Stdio]`, path
+dependency on `..` with `caps: []`). It loads an
 English and an Indonesian JSON catalog, then prints a greeting in both
 locales, pluralized cart lines, a message served through the fallback
 chain, currency and number formatting, long dates, a Unix timestamp,
 and gettext context and plural lookups from a PO catalog, and a
 negotiated locale.
 
-Run it from the package root:
+From the package root:
 
 ```bash
 cd examples && blood run
@@ -33,5 +38,10 @@ Berkas
 id-ID
 ```
 
-The same catalogs are kept as files in `../locales/en.json` and
-`../locales/id.json`, ready to read from disk and pass to `add_json`.
+The catalogs above are embedded as strings in `main.blood`; the
+example reads no files, which is why its manifest needs no `.Fs`
+capability. The same catalogs are also kept as files in
+`../locales/en.json` and `../locales/id.json` for consumers that
+prefer to read them from disk and pass the contents to `add_json`
+(that reading, and the `.Fs` capability for it, would be the
+consumer's own).

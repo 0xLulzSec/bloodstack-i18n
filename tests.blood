@@ -648,9 +648,9 @@ test "zoned datetime conversion and formatting" {
     assert z.hour == 19 && z.minute == 0 && z.weekday == 1
     assert z.offset_seconds == 25200 && z.abbreviation == "WIB" && !z.is_dst
     assert format_unix_datetime_zone("id-ID", jul, "Asia/Jakarta") is
-        .Ok("Senin, 15 Juli 2024 19.00.00 WIB")
+        .Ok("Senin, 15 Juli 2024 19.00.00 WIB (UTC+07:00)")
     assert format_unix_datetime_zone("en-US", jul, "America/New_York") is
-        .Ok("Monday, July 15, 2024 8:00:00 AM EDT")
+        .Ok("Monday, July 15, 2024 8:00:00 AM EDT (UTC-04:00)")
     assert format_unix_date_zone("en-US", jul, "Pacific/Auckland") is
         .Ok("July 16, 2024")
     // Round trip through every supported zone, both seasons.
@@ -1467,4 +1467,236 @@ test "r4 negotiate and fallback caps" {
     }
     assert std.text.join(fallback_chain("id-ID", "en-US", looped),
         ",") == "id-ID,id,en-US,en"
+}
+
+test "zone rules version unpinned and 20 zones frozen" {
+    // Honest label: no tzdata release is claimed.
+    assert time_zone_rules_version() ==
+        "unpinned-hand-coded-20-zones-extrapolated-2008-9999"
+    assert std.text.join(supported_time_zones(), ",") ==
+        "UTC,Asia/Jakarta,Asia/Makassar,Asia/Jayapura,Asia/Bangkok,Asia/Singapore,Asia/Shanghai,Asia/Tokyo,Asia/Kolkata,Asia/Dubai,Europe/London,Europe/Paris,Europe/Berlin,America/New_York,America/Toronto,America/Chicago,America/Denver,America/Los_Angeles,Australia/Sydney,Pacific/Auckland"
+    // Aliases and abbreviations are not zone names.
+    assert utc_offset_seconds("Etc/UTC", 1721044800) is .Err(_)
+    assert utc_offset_seconds("WIB", 1721044800) is .Err(_)
+    assert utc_offset_seconds("asia/jakarta", 1721044800) is .Err(_)
+}
+
+test "zone format carries offset and southern gap overlap" {
+    let jul: i64 = 1721044800
+    let jan: i64 = 1705320000
+    assert format_unix_datetime_zone("en-US", jul, "Asia/Kolkata") is
+        .Ok("Monday, July 15, 2024 5:30:00 PM IST (UTC+05:30)")
+    assert format_unix_datetime_zone("en-US", jan, "America/Chicago") is
+        .Ok("Monday, January 15, 2024 6:00:00 AM CST (UTC-06:00)")
+    assert format_unix_datetime_zone("en-US", jul, "Asia/Shanghai") is
+        .Ok("Monday, July 15, 2024 8:00:00 PM CST (UTC+08:00)")
+    // Plain unix formatting is labelled UTC, never bare local.
+    assert format_unix_datetime_utc("en-US", 0) ==
+        "Thursday, January 1, 1970 12:00:00 AM UTC"
+    // Southern hemisphere gap and overlap stay explicit errors;
+    // fold picks occurrences exactly one hour apart.
+    assert unix_from_zoned("Australia/Sydney", 2024, 10, 6, 2, 30, 0) is .Err(_)
+    assert unix_from_zoned("Pacific/Auckland", 2024, 9, 29, 2, 30, 0) is .Err(_)
+    assert unix_from_zoned("Australia/Sydney", 2024, 4, 7, 2, 30, 0) is .Err(_)
+    assert unix_from_zoned("Pacific/Auckland", 2024, 4, 7, 2, 30, 0) is .Err(_)
+    let first = unix_from_zoned_fold("Australia/Sydney", 2024, 4, 7, 2, 30, 0, false)
+    let second = unix_from_zoned_fold("Australia/Sydney", 2024, 4, 7, 2, 30, 0, true)
+    assert first is .Ok(_) && second is .Ok(_)
+    let first_value = match first { .Ok(v) => v, .Err(_) => 0 }
+    let second_value = match second { .Ok(v) => v, .Err(_) => 0 }
+    assert second_value - first_value == 3600
+}
+
+test "zone range boundaries and checked legacy date fate" {
+    // Extrapolation range is exact: 2008-01-01T00:00:00Z through
+    // 9999-12-31T23:59:59Z, one second outside either end errors.
+    assert zoned_datetime("Asia/Jakarta", 1199145600) is .Ok(_)
+    assert zoned_datetime("Asia/Jakarta", 1199145599) is .Err(_)
+    assert zoned_datetime("UTC", 253402300799) is .Ok(_)
+    assert zoned_datetime("UTC", 253402300800) is .Err(_)
+    assert unix_from_zoned("Asia/Jakarta", 2007, 12, 31, 23, 59, 59) is .Err(_)
+    assert unix_from_zoned("Asia/Jakarta", 2024, 13, 1, 0, 0, 0) is .Err(_)
+    assert unix_from_zoned("Asia/Jakarta", 2024, 1, 0, 0, 0, 0) is .Err(_)
+    assert unix_from_zoned("Asia/Jakarta", 2024, 1, 15, 12, 60, 0) is .Err(_)
+    // Checked date/time APIs reject the same invalid fields;
+    // unchecked legacy formatters stay for compatibility and are
+    // documented as unvalidated, with zero-padded years.
+    assert format_date_checked("en-US", 2026, 2, 30) is .Err(_)
+    assert format_date_checked("en-US", 2026, 13, 1) is .Err(_)
+    assert format_date_checked("en-US", 2026, 0, 1) is .Err(_)
+    assert format_time_checked("en-US", 24, 0, 0) is .Err(_)
+    assert format_time_checked("en-US", 23, 60, 0) is .Err(_)
+    assert format_time_checked("en-US", 23, 59, 60) is .Err(_)
+    assert format_date("en-CA", 5, 1, 2) == "0005-01-02"
+}
+
+test "plural pt-PT region audit and parent serving" {
+    // Region spellings normalize to the pt-PT rule, never to pt.
+    for loc in ["pt-PT", "pt_PT", "PT-pt", "pt-PT-x-private"] {
+        assert plural_category(loc, 0) == "other"
+        assert plural_category(loc, 1) == "one"
+        assert plural_category(loc, 1000000) == "many"
+        assert plural_category_decimal(loc, "1.0") is .Ok("other")
+    }
+    // Sibling regions share the parent language rule.
+    assert plural_category("pt-BR", 0) == "one"
+    assert plural_category("pt-AO", 0) == "one"
+    assert plural_category("en-GB", 1) == plural_category("en-US", 1)
+    assert plural_category("es-419", 1000000) == "many"
+    // Parent catalog serving a pt-PT request uses the serving
+    // (pt) category; a pt-PT catalog, when present, wins.
+    let parent = Translator.new("pt")
+    parent.add_entry("pt", "files.one", "{count} ficheiro-pt")
+    parent.add_entry("pt", "files.other", "{count} ficheiros-pt")
+    assert parent.plural("pt-PT", "files", 0, params()) == "0 ficheiro-pt"
+    parent.add_entry("pt-PT", "files.one", "{count} ficheiro-pt-PT")
+    parent.add_entry("pt-PT", "files.other", "{count} ficheiros-pt-PT")
+    assert parent.plural("pt-PT", "files", 0, params()) == "0 ficheiros-pt-PT"
+}
+
+test "parse limits defaults and lower only" {
+    let defaults = default_parse_limits()
+    assert defaults.max_input_bytes == MAX_CATALOG_BYTES
+    assert defaults.max_entries == MAX_CATALOG_ENTRIES
+    assert defaults.max_decoded_bytes == MAX_MO_STRING_BYTES
+    assert defaults.max_string_bytes == MAX_MO_STRING_BYTES
+    assert defaults.max_depth == 128
+    assert defaults.validate() is .Ok(_)
+    // Zero and over-hard-cap limits are refused: configuration
+    // can only tighten, never widen, the catalog budgets.
+    let zero = ParseLimits {
+        max_input_bytes: 0, max_entries: 1, max_decoded_bytes: 1,
+        max_string_bytes: 1, max_depth: 1,
+    }
+    assert zero.validate() is .Err(_)
+    let widened = ParseLimits {
+        max_input_bytes: MAX_CATALOG_BYTES + 1,
+        max_entries: MAX_CATALOG_ENTRIES,
+        max_decoded_bytes: MAX_MO_STRING_BYTES,
+        max_string_bytes: MAX_MO_STRING_BYTES,
+        max_depth: 128,
+    }
+    assert widened.validate() is .Err(_)
+    let tight = ParseLimits {
+        max_input_bytes: 64, max_entries: 1,
+        max_decoded_bytes: 64, max_string_bytes: 64, max_depth: 4,
+    }
+    let t = Translator.new("en")
+    assert t.add_json_with_limits("en", "{\"a\": \"b\"}", tight) is .Ok(1)
+    assert t.add_json_with_limits("en",
+        "{\"a\": \"b\", \"c\": \"d\"}", tight) is .Err(_)
+    let tiny = ParseLimits {
+        max_input_bytes: 4, max_entries: 10,
+        max_decoded_bytes: 64, max_string_bytes: 64, max_depth: 4,
+    }
+    assert t.add_json_with_limits("en", "{\"a\": \"b\"}", tiny) is .Err(_)
+    assert parse_po_with_limits(
+        "msgid \"a\"\nmsgstr \"b\"\n", tiny) is .Err(_)
+    assert parse_po_with_limits(
+        "msgid \"a\"\nmsgstr \"b\"\n", tight) is .Ok(_)
+}
+
+fn tight_limits(
+    entries: u64, decoded: u64, string: u64, depth: u64,
+) -> ParseLimits {
+    ParseLimits {
+        max_input_bytes: 1048576, max_entries: entries,
+        max_decoded_bytes: decoded, max_string_bytes: string,
+        max_depth: depth,
+    }
+}
+
+test "parse limits wired into json po mo parsers" {
+    // JSON depth: {"a": {"b": "x"}} nests values two deep.
+    assert parse_catalog_with_limits("{\"a\": {\"b\": \"x\"}}",
+        tight_limits(10, 1024, 1024, 1)) is .Err(_)
+    assert parse_catalog_with_limits("{\"a\": {\"b\": \"x\"}}",
+        tight_limits(10, 1024, 1024, 2)) is .Ok(_)
+    // JSON per-string and aggregate decoded (keys+values = 6).
+    assert parse_catalog_with_limits("{\"a\": \"xyz\"}",
+        tight_limits(10, 1024, 2, 4)) is .Err(_)
+    assert parse_catalog_with_limits("{\"a\": \"bb\", \"c\": \"dd\"}",
+        tight_limits(10, 5, 1024, 4)) is .Err(_)
+    assert parse_catalog_with_limits("{\"a\": \"bb\", \"c\": \"dd\"}",
+        tight_limits(10, 6, 1024, 4)) is .Ok(_)
+    // JSON entries enforced in the parser, not after it.
+    assert parse_catalog_with_limits("{\"a\": \"b\", \"c\": \"d\"}",
+        tight_limits(1, 1024, 1024, 4)) is .Err(_)
+    // PO per-field string, including a field joined from
+    // continuation chunks that are each under the limit.
+    assert parse_po_with_limits("msgid \"abcd\"\nmsgstr \"e\"\n",
+        tight_limits(10, 1024, 3, 4)) is .Err(_)
+    assert parse_po_with_limits(
+        "msgid \"ab\"\n\"cd\"\nmsgstr \"e\"\n",
+        tight_limits(10, 1024, 3, 4)) is .Err(_)
+    // PO aggregate decoded fields and entry count.
+    let two_po = "msgid \"a\"\nmsgstr \"b\"\n\nmsgid \"c\"\nmsgstr \"d\"\n"
+    assert parse_po_with_limits(two_po,
+        tight_limits(10, 3, 1024, 4)) is .Err(_)
+    assert parse_po_with_limits(two_po,
+        tight_limits(10, 4, 1024, 4)) is .Ok(_)
+    assert parse_po_with_limits(two_po,
+        tight_limits(1, 1024, 1024, 4)) is .Err(_)
+    // MO: string, decoded aggregate, and entries are refused
+    // from the tables, before strings are copied.
+    let catalog = match parse_po("msgid \"abcd\"\nmsgstr \"efgh\"\n") {
+        .Ok(v) => v,
+        .Err(_) => PoCatalog {
+            header: Map.new<str, str>(),
+            entries: Vec.new<PoEntry>(),
+            plurals: default_plural_forms(),
+        },
+    }
+    let mo = catalog.to_mo()
+    assert parse_mo_with_limits(mo,
+        tight_limits(10, 1024, 3, 4)) is .Err(_)
+    assert parse_mo_with_limits(mo,
+        tight_limits(10, 7, 1024, 4)) is .Err(_)
+    // (to_mo also writes a header entry, so the exact decoded
+    // total is above the two 4-byte fields alone.)
+    assert parse_mo_with_limits(mo,
+        tight_limits(10, 4096, 1024, 4)) is .Ok(_)
+    let two_mo = match parse_po(two_po) {
+        .Ok(v) => v.to_mo(),
+        .Err(_) => mo,
+    }
+    assert parse_mo_with_limits(two_mo,
+        tight_limits(1, 1024, 1024, 4)) is .Err(_)
+    // MO amplification under tight limits: 8 entries pointing
+    // at one shared 1000-byte string claim 16000 decoded bytes
+    // from a ~1.1 KiB file; max_decoded_bytes refuses it even
+    // though input, entries, and per-string limits all pass.
+    let count: u64 = 8
+    let string_len: u64 = 1000
+    let tables_at: u64 = 28
+    let strings_at = tables_at + count * 16
+    let total = strings_at + string_len + 1
+    let bytes = Vec.filled<u8>(total, 97)
+    mo_put_u32_tight(mut bytes, 0, 2500072158)
+    mo_put_u32_tight(mut bytes, 4, 0)
+    mo_put_u32_tight(mut bytes, 8, count)
+    mo_put_u32_tight(mut bytes, 12, tables_at)
+    mo_put_u32_tight(mut bytes, 16, tables_at + count * 8)
+    mo_put_u32_tight(mut bytes, 20, 0)
+    mo_put_u32_tight(mut bytes, 24, 0)
+    let i: u64 = 0
+    loop {
+        if i >= count { break }
+        mo_put_u32_tight(mut bytes, tables_at + i * 8, string_len)
+        mo_put_u32_tight(mut bytes, tables_at + i * 8 + 4, strings_at)
+        mo_put_u32_tight(mut bytes, tables_at + count * 8 + i * 8, string_len)
+        mo_put_u32_tight(mut bytes, tables_at + count * 8 + i * 8 + 4, strings_at)
+        i = i + 1
+    }
+    bytes[total - 1] = 0
+    let amplified = parse_mo_with_limits(bytes,
+        tight_limits(64, 4096, 2000, 4))
+    assert amplified is .Err(m) && m.contains("budget")
+}
+
+fn mo_put_u32_tight(mut bytes: Vec<u8>, offset: u64, value: u64) {
+    bytes[offset] = (value % 256).to_u8()
+    bytes[offset + 1] = ((value / 256) % 256).to_u8()
+    bytes[offset + 2] = ((value / 65536) % 256).to_u8()
+    bytes[offset + 3] = ((value / 16777216) % 256).to_u8()
 }

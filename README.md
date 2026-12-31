@@ -15,6 +15,23 @@ No release tag exists yet for this package (local development version 0.2.0), so
 Dep { name: "bloodstack_i18n", source: .Path { path: "../bloodstack-i18n" }, caps: [] }
 ```
 
+Path dependencies must be workspace members: put a `workspace.blood`
+at the common ancestor of your project and the clone, declaring both
+(a bare `../bloodstack-i18n` path dependency without it is refused by the
+toolchain):
+
+```blood
+Workspace {
+    members: ["app", "bloodstack-i18n"]
+    toolchain: "0.0.28"
+}
+```
+
+That is, `app/` (your project; replace `app` with its directory name)
+sits next to `bloodstack-i18n/` under that ancestor, and the `Dep` above goes in
+`app/package.blood`. If your layout differs, adjust the member names
+and the `Dep` path together so both still resolve to workspace members.
+
 See `examples/package.blood` for a runnable consumer manifest.
 
 ## Quick start
@@ -427,8 +444,16 @@ format_unix_datetime("id-ID", 0)  // Kamis, 1 Januari 1970 00.00.00
 
 ### Time zones
 
-Named-zone conversion applies the daylight-saving rules currently in
-force for each supported zone: `UTC`, `Asia/Jakarta` (WIB),
+Named-zone conversion is **experimental and not pinned to a tzdata
+release**: 20 hand-coded zones (frozen list; adding one requires a
+per-zone audit plus transition vectors from a pinned tzdata
+artifact) with the daylight-saving rules currently in force,
+extrapolated unchanged from 2008-01-01 UTC through 9999-12-31 UTC.
+That extrapolation is not knowledge of future law.
+`time_zone_rules_version()` returns
+`"unpinned-hand-coded-20-zones-extrapolated-2008-9999"` so callers
+can detect the unpinned state instead of assuming a tzdata pin.
+Supported zones: `UTC`, `Asia/Jakarta` (WIB),
 `Asia/Makassar` (WITA), `Asia/Jayapura` (WIT), `Asia/Bangkok`,
 `Asia/Singapore`, `Asia/Shanghai`, `Asia/Tokyo`, `Asia/Kolkata`
 (UTC+5:30), `Asia/Dubai`, `Europe/London` (GMT/BST), `Europe/Paris`
@@ -442,7 +467,7 @@ and `Europe/Berlin` (CET/CEST), `America/New_York` and
 utc_offset_seconds("America/New_York", 1721044800)       // .Ok(-14400), EDT
 time_zone_abbreviation("Asia/Jakarta", 1721044800)       // .Ok("WIB")
 format_unix_datetime_zone("id-ID", 1721044800, "Asia/Jakarta")
-// .Ok("Senin, 15 Juli 2024 19.00.00 WIB")
+// .Ok("Senin, 15 Juli 2024 19.00.00 WIB (UTC+07:00)")
 zoned_datetime("Europe/London", 1721044800)              // wall-clock fields
 unix_from_zoned("Asia/Jakarta", 2024, 7, 15, 19, 0, 0)   // .Ok(1721044800)
 ```
@@ -451,9 +476,17 @@ unix_from_zoned("Asia/Jakarta", 2024, 7, 15, 19, 0, 0)   // .Ok(1721044800)
 `offset_seconds`, `abbreviation`, and `is_dst`;
 `format_unix_date_zone` and `format_unix_datetime_zone` render them
 in a locale. `unix_from_zoned(zone, year, month, day, hour, minute,
-second)` converts wall-clock time back. Rules apply from
-2008-01-01 UTC through 9999, the span where every rule above holds
-as written. Outside that span, an unknown zone name, an invalid
+second)` converts wall-clock time back. Formatted zone output
+always carries the numeric offset (`WIB (UTC+07:00)`), because
+abbreviations alone are ambiguous (CST, BST, IST); plain
+`format_unix_datetime_utc` labels its output `UTC`. The checked
+date/time formatters (`format_date_checked`,
+`format_date_long_checked`, `format_time_checked`) reject invalid
+fields; the unchecked legacy formatters remain for compatibility
+and do not validate. Rules are extrapolated from 2008-01-01 UTC
+through 9999-12-31 UTC; before 2008 is an explicit error, not a
+historical-rules guess. Outside that span, an unknown zone name
+(aliases such as `Etc/UTC` included), an invalid
 date, a wall time in the spring-forward gap, and a wall time in the
 fall-back overlap are all explicit `Result.Err` values — never a
 silent shift. `unix_from_zoned_fold(..., second_occurrence)` resolves
@@ -534,10 +567,28 @@ gettext fixtures live in `fixtures/`.
   Devanagari/Bengali/Arabic-Indic digit shaping), and currency
   symbols cover the codes listed above (other codes render as
   `CODE amount` with their exponent applied).
-- Time-zone rules cover the zones listed above, with the rules
-  currently in force applied from 2008-01-01 UTC through 9999;
-  earlier instants are an explicit error rather than a guess at
-  historical rules, and zones beyond the list are not resolved.
+- Time-zone rules are experimental, hand-coded for the frozen
+  20 zones above, and **not pinned to any tzdata release**
+  (`time_zone_rules_version()` says so); rules currently in force
+  are extrapolated 2008-01-01 UTC through 9999-12-31 UTC, which
+  future legislation can invalidate. Earlier instants are an
+  explicit error rather than a guess at historical rules, and
+  zones beyond the list (aliases included) are not resolved.
+- `ParseLimits` is lower-only: defaults equal the hard catalog
+  caps (16 MiB input/decoded/string, 262144 entries, depth 128),
+  callers may only tighten them, and the plain `parse_*` entry
+  points run with the defaults. The `*_with_limits` entry points
+  (`parse_catalog_with_limits`, `parse_po_with_limits`,
+  `parse_po_bytes_with_limits`, `parse_mo_with_limits`,
+  `Translator.add_json_with_limits`) enforce every field inside
+  the parsers: input bytes before parsing, entries as they
+  arrive, per-string bytes (PO fields after continuation
+  joining; MO raw strings before copying), aggregate decoded
+  string bytes (a shared-string MO cannot amplify past it), and
+  JSON nesting depth. PO/MO are flat, so depth has nothing to
+  bound there; PO comments/references and `parse_po_bytes`
+  transcoding are bounded by the input limit, not counted as
+  decoded strings.
 - `catalog.to_mo()` writes no hash table (readers do not need one)
   and `catalog.to_po()` writes one-line strings without wrapping.
 - Locale negotiation ranks related tags by closeness, script
@@ -560,7 +611,7 @@ gettext fixtures live in `fixtures/`.
 
 ```bash
 blood check
-blood test --release    # 117 tests, including deterministic PO/MO/plural
+blood test --release    # 124 tests, including deterministic PO/MO/plural
               # parser fuzz and catalog/expression budget caps
               # (fuzz_tests.blood)
 cd examples && blood run     # example program

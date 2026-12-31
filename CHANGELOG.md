@@ -5,6 +5,12 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
+- Audit fix: PO `#|` previous-entry lines can no longer corrupt
+  the active entry — a `#|` continuation only extends a previous
+  field, a plain continuation after `#|` is an error, duplicate
+  previous records are rejected, and `#~|` after a complete
+  obsolete entry attaches to the next entry.
+
 - Differential review round 4 (security): `format_selectordinal_message`
   no longer traps on non-ASCII literal text (branch, quoted, or
   outer) and strips bidi controls from the whole rendered message;
