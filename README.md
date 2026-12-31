@@ -438,7 +438,9 @@ gettext fixtures live in `fixtures/`.
 
 ```bash
 blood check
-blood test
+blood test    # 64 tests, including deterministic PO/MO/plural
+              # parser fuzz and catalog/expression budget caps
+              # (fuzz_tests.blood)
 cd examples && blood run     # example program
 ```
 

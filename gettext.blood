@@ -4,6 +4,14 @@ namespace bloodstack_i18n
 // selection from the Plural-Forms header expression, and msgctxt
 // contexts. Catalog text is read as UTF-8.
 
+// Resource budgets: catalog input above MAX_CATALOG_BYTES and a
+// Plural-Forms expression above MAX_PLURAL_EXPRESSION_BYTES are
+// refused with an error instead of consuming unbounded memory or
+// parser recursion. MO header counts are also checked against the
+// actual input length before any table is read.
+pub const MAX_CATALOG_BYTES: u64 = 16777216
+pub const MAX_PLURAL_EXPRESSION_BYTES: u64 = 1024
+
 // ---------- plural forms ----------
 
 pub struct PluralForms {
@@ -74,6 +82,9 @@ pub fn PluralForms.index(f: PluralForms, n: i64) -> u64 {
 // Plural-Forms headers — n, integer literals, parentheses, unary
 // ! and -, * / %, + -, comparisons, &&, ||, and ?:.
 pub fn eval_plural_expression(expression: str, n: i64) -> Result<i64, str> {
+    if expression.len() > MAX_PLURAL_EXPRESSION_BYTES {
+        return .Err("plural expression exceeds ${MAX_PLURAL_EXPRESSION_BYTES} byte budget")
+    }
     let p = ExprParser { src: expression.clone(), pos: 0, n: n, failed: false }
     let value = expr_ternary(mut p)
     expr_skip_ws(mut p)
@@ -908,6 +919,9 @@ fn po_append(mut b: PoBuilder, value: str, line_no: u64) -> Result<u64, str> {
 // header entry feeds PoCatalog.header and the plural rule instead
 // of appearing in entries.
 pub fn parse_po(text: str) -> Result<PoCatalog, str> {
+    if text.len() > MAX_CATALOG_BYTES {
+        return .Err("PO catalog exceeds ${MAX_CATALOG_BYTES} byte budget")
+    }
     let src = text.clone()
     // Strip a UTF-8 byte order mark.
     if src.len() >= 3 && src.byte(0) == 239 && src.byte(1) == 187 &&
@@ -1229,6 +1243,9 @@ fn decode_catalog_bytes(bytes: Vec<u8>, charset: str) -> Result<str, str> {
 // Parse PO catalog bytes, transcoding from the charset named in the
 // header (UTF-8, ISO-8859-1, or windows-1252) before parsing.
 pub fn parse_po_bytes(bytes: Vec<u8>) -> Result<PoCatalog, str> {
+    if bytes.len() > MAX_CATALOG_BYTES {
+        return .Err("PO catalog exceeds ${MAX_CATALOG_BYTES} byte budget")
+    }
     // The header is ASCII in every supported charset, so a Latin-1
     // reading is enough to find the declared charset.
     let probe_r = decode_catalog_bytes(bytes, "iso-8859-1")
@@ -1264,6 +1281,9 @@ fn context_separator() -> str {
 // in the original string as "context\x04msgid" and plural originals
 // and translations are NUL-separated, per the MO format.
 pub fn parse_mo(bytes: Vec<u8>) -> Result<PoCatalog, str> {
+    if bytes.len() > MAX_CATALOG_BYTES {
+        return .Err("MO catalog exceeds ${MAX_CATALOG_BYTES} byte budget")
+    }
     if bytes.len() < 28 {
         return .Err("MO catalog is shorter than its 28-byte header".clone())
     }

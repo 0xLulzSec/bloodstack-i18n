@@ -1,0 +1,72 @@
+namespace bloodstack_i18n
+
+// Deterministic parser fuzz harness: fixed seed catalogs mutated by
+// a fixed-seed LCG for a bounded number of iterations. Parsers must
+// return a value or an Err; a crash, panic, or hang fails the test.
+
+fn trust_next(state: u64) -> u64 {
+    (state * 1103515245 + 12345) % 2147483648
+}
+
+fn trust_po_seed() -> str {
+    "msgid \"\"\nmsgstr \"Content-Type: text/plain; charset=UTF-8\\n\"\n\"Plural-Forms: nplurals=2; plural=(n != 1);\\n\"\n\nmsgid \"hello\"\nmsgstr \"halo\"\n\nmsgid \"one file\"\nmsgid_plural \"many files\"\nmsgstr[0] \"satu berkas\"\nmsgstr[1] \"banyak berkas\"\n"
+}
+
+test "fuzz po mo and plural parsers deterministic corpus" {
+    let po = trust_po_seed()
+    let good = parse_po(po)
+    assert good is .Ok(_)
+    let catalog = match good { .Ok(v) => v, .Err(_) => PoCatalog { header: Map.new<str, str>(), entries: Vec.new<PoEntry>(), plurals: default_plural_forms() } }
+    let mo = catalog.to_mo()
+    assert parse_mo(mo) is .Ok(_)
+    let alphabet = "msgidtrol[]\"\\n=;()?:%!&|<>+-*/0123456789 \t#"
+    let state: u64 = 777000111
+    let iter: u64 = 0
+    loop {
+        if iter >= 2000 { break }
+        state = trust_next(state)
+        let pos = state % po.len()
+        state = trust_next(state)
+        let ch = alphabet[state % alphabet.len()..state % alphabet.len() + 1]
+        let mutated = "${po[0..pos]}${ch}${po[pos + 1..po.len()]}"
+        let r = parse_po(mutated)
+        assert r is .Ok(_) || r is .Err(_)
+        state = trust_next(state)
+        let bytes = mo.clone()
+        if !bytes.is_empty() {
+            let bpos = state % bytes.len()
+            bytes[bpos] = bytes[bpos] ^ (1 + (state / 7 % 255)).to_u8()
+            let m = parse_mo(bytes)
+            assert m is .Ok(_) || m is .Err(_)
+        }
+        state = trust_next(state)
+        let exprs = ["n != 1", "n%10==1 && n%100!=11 ? 0 : 1", "((n))", "n/0", "n<<2|1"]
+        let e = eval_plural_expression(exprs[state % exprs.len()], state.to_i64() % 1000)
+        assert e is .Ok(_) || e is .Err(_)
+        iter = iter + 1
+    }
+    // Hostile MO header: huge declared string count, tiny input.
+    let hostile = Vec.new<u8>()
+    let head = [222u64, 18, 4, 149, 0, 0, 0, 0, 255, 255, 255, 255,
+        28, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for b in head { hostile.push(b.to_u8()) }
+    assert parse_mo(hostile) is .Err(_)
+}
+
+test "budget catalog and plural expression caps" {
+    let big_expr = "n"
+    loop {
+        if big_expr.len() > MAX_PLURAL_EXPRESSION_BYTES { break }
+        big_expr = "${big_expr}+n"
+    }
+    assert eval_plural_expression(big_expr, 3) is .Err(m) && m.contains("budget")
+    assert eval_plural_expression("n != 1", 3) is .Ok(1)
+    let big_po = "x"
+    loop {
+        if big_po.len() > MAX_CATALOG_BYTES { break }
+        big_po = "${big_po}${big_po}"
+    }
+    assert parse_po(big_po) is .Err(m) && m.contains("budget")
+    let big_mo = Vec.filled<u8>(MAX_CATALOG_BYTES + 1, 0)
+    assert parse_mo(big_mo) is .Err(m) && m.contains("budget")
+}
