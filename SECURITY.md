@@ -20,6 +20,8 @@ Report it privately through GitHub private vulnerability reporting
 for this repository:
 <https://github.com/0xLulzSec/bloodstack-i18n/security/advisories/new>
 
+You can also reach the maintainer at anonymous@rebirth666.com.
+
 A useful report includes:
 
 - the package name and exact version, and the Blood toolchain version
