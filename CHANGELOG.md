@@ -5,31 +5,159 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## [Unreleased]
 
-- Audit hardening (BLOODSTACK-I18N-01..05): MessageFormat
-  `format_selectordinal_message` aggregate output is capped at
-  `MAX_CATALOG_BYTES` across literals, substitutions, and nested
-  branches, and simple placeholders no longer rescan the whole
-  template. PO parsing rejects comments/flags inside an entry,
-  `#|` records inside an entry, non-canonical `msgstr[ 1]` /
-  `msgstr[01]` indices, raw control bytes in strings, and `\x`
-  escapes past two hex digits; tab-separated references split
-  correctly. Catalog scale: header duplicate detection is linear
-  with a 512-field cap, lookups use a built index, a gettext merge
-  past the entry/decoded-byte budgets is refused whole, MO strings
-  may not overlap the hash table, hash entries are validated, and
-  a nonzero MO revision minor is rejected. `normalize_locale`
-  rejects empty subtags and inner whitespace (`en--US`, `-en`,
-  `en - US`); negotiation examines at most 1024 available entries;
+- ICU MessageFormat completed past selectordinal: new
+  `format_message(locale, count, template, params)` implements
+  `plural` (including `offset:N`, exact `=N` against the original
+  count, category and `#` on the adjusted count), `selectordinal`,
+  and `select` (value from params, unknown value takes `other`),
+  nested to depth 8 with `#` binding to the nearest enclosing
+  plural/selectordinal. Fail-closed: `number`/`date`/other ICU
+  types, missing `other`, duplicate/unknown selectors, exact
+  selectors in `select`, a `select` argument with no value,
+  malformed or over-cap offset, offset underflowing i64, and a
+  plural/selectordinal locale outside the hand-coded category
+  table (unpinned; `fil` is ordinal-only) are explicit errors,
+  never a guessed category. `format_selectordinal_message` keeps
+  its narrower contract unchanged.
+- Audit hardening integrated with the checked-API surface:
+  MessageFormat aggregate output is capped at `MAX_CATALOG_BYTES`
+  across literals, substitutions, and nested branches, and simple
+  placeholders no longer rescan the whole template. PO parsing
+  rejects comments/flags inside an entry, `#|` records inside an
+  entry, non-canonical `msgstr[ 1]` / `msgstr[01]` indices, raw
+  control bytes in strings, and `\x` escapes past two hex digits;
+  tab-separated references split correctly. Catalog scale: header
+  duplicate detection is linear with a 512-field cap, lookups use
+  a built index, a gettext merge past the entry/decoded-byte
+  budgets is refused whole, MO strings may not overlap the hash
+  table, hash entries are validated, and a nonzero MO revision
+  minor is rejected. `normalize_locale` rejects empty subtags and
+  inner whitespace (`en--US`, `-en`, `en - US`); negotiation keeps
+  the 256-entry examined cap and the fail-closed default rule,
+  with map de-duplication and one-pass rejection filtering;
   `placeholders` lists at most 1024 names while
   `placeholders_match` compares full sets. Breaking:
   `interpolate_html` now also entity-encodes space, tab, newline,
   CR, FF, `=`, backtick, and `/` in values and replaces
   `javascript:`/`vbscript:`/`data:` values with `#blocked`, so
   unquoted-attribute and URL contexts cannot be broken out of.
-  Test fixtures resolve from both the package root and `examples/`.
-  CI is pinned (checkout SHA, ubuntu-24.04) and runs the test suite
-  from `examples/` plus `ci-smoke.sh`.
+  `fil` ordinal category/categories now apply (ordinal-only;
+  cardinal checked entry points still refuse it). Test fixtures
+  resolve from both the package root and `examples/`. CI is pinned
+  (checkout SHA, ubuntu-24.04) and runs the test suite from
+  `examples/` plus `ci-smoke.sh`. Test count 148 -> 156.
 
+## [0.3.2] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.3.1] - 2027-01-01
+
+### Added
+
+- NOTICE file with copyright and license attribution, added after the v0.3.0 tag; patch release so the tagged tree carries it.
+
+
+## [0.3.0] - 2027-01-01
+
+- **BREAKING:** `format_unix_datetime_zone` now always appends
+  the numeric UTC offset to its output, e.g. `… WIB` became
+  `… WIB (UTC+07:00)` (suffix grammar ` (UTC+HH:MM)` /
+  ` (UTC-HH:MM)`, following the instant across DST). Zone
+  abbreviations alone are ambiguous (CST/BST/IST), so the
+  offset is part of the format. Consumers matching,
+  snapshotting, or parsing the exact string must update; see
+  the migration note in the README time-zone section (store
+  unix seconds + zone id, dual-read stored strings, no
+  legacy-format toggle exists). `format_unix_datetime_utc`
+  is unchanged. This entry must move into the version section
+  of the first release that contains it before any tag is
+  made; the package version is not bumped by this declaration.
+- **BREAKING:** locale negotiation is fail-closed at its edges.
+  A header truncated at the 64 KiB examined cap now parses only
+  comma-terminated pieces; the partial tail piece is dropped
+  whole, so a refusal cut mid-tag (`en-US;q=0` cut after
+  `en-U`) is never misread as a positive wish. The default
+  locale serves only when it is itself in `available` (and not
+  rejected); otherwise the first available locale that is not
+  rejected serves, and `""` when there is none, consistently
+  for `negotiate`, `negotiate_accept_language`, the wildcard,
+  and the no-match path. Both forms examine at most the first
+  256 `available` entries. Declared scope: `sh;q=0` is the
+  range `sr-Latn` (rejects `sr-Latn`, not bare `sr`),
+  extension ranges cover only themselves, grandfathered tags
+  cover themselves, and a refusal past the examined caps is
+  not honored (anti-DoS bound, now stated in the README).
+- Added: `currency_exponent_checked(code)` — `Err` for a
+  malformed code and for a well-shaped code outside the
+  hand-coded known-code table, without echoing the caller's
+  code — plus `format_currency_checked`,
+  `format_currency_decimals_checked`, `format_percent_checked`
+  (decimals past 10 and non-finite values are `Err` instead of
+  the legacy clamp/label), and
+  `format_currency_decimal_exact` (excess precision is `Err`,
+  trailing zeros pass). The legacy forms keep their declared
+  behavior: `currency_exponent` reads unknown/malformed codes
+  as 2, `format_currency` renders `XYZ` at scale 2 and an
+  invalid code as `???`, float forms clamp decimals to 10,
+  and `format_currency_decimal` remains display-only, always
+  rounding half away from zero (the only rounding mode).
+  Declared caps and grammar: decimal text at most 10,000
+  characters, exponent at most 10,000, at most 100 places;
+  money grammar `[+-] (digits ["." [digits]] | "." digits)
+  [eE [+-] digits]`, grouping commas rejected.
+- Added (recorded late, shipped earlier in this unreleased
+  line): `ParseLimits`, `default_parse_limits`,
+  `time_zone_rules_version`, and the five `*_with_limits`
+  entry points (`parse_catalog_with_limits`,
+  `parse_po_with_limits`, `parse_po_bytes_with_limits`,
+  `parse_mo_with_limits`, `Translator.add_json_with_limits`).
+
+- Breaking: plural/ordinal locales outside the supported table
+  no longer inherit a guessed generic one/other rule.
+  `plural_supported_locales()` / `plural_supported(locale)` name
+  the 32 rule keys (31 languages plus `pt-PT`, now detected
+  through script subtags, so `pt-Latn-PT` takes the `pt-PT`
+  rule); the plain entry points fall back to `other` /
+  `["other"]` for an unsupported or invalid locale,
+  `plural_category_decimal` returns `Err`, and new checked entry
+  points (`plural_category_checked`, `plural_category_f_checked`,
+  `plural_category_decimal_checked`, `plural_categories_checked`,
+  `ordinal_category_checked`, `ordinal_categories_checked`)
+  return an explicit error. Languages that happened to match the
+  old generic rule (`de`, `nl`, `sv`, …) now read `other` at
+  count 1 until they enter the table with characterization
+  vectors. A `Translator` catalog in an unsupported language
+  serves its `.other` form; a supported catalog serving an
+  unsupported request is unchanged.
+- CLDR label downgraded to match provenance (unpinned): plural,
+  ordinal, Indian-grouping, currency-exponent, and English
+  12-hour-clock tables are now stated everywhere as hand-coded
+  rules modelled on CLDR data (unpinned, not generated from or
+  pinned to a CLDR release), the `vi` rule as hand-adjusted
+  following CLDR 49 as a reference (provenance, not a pin), and
+  the ICU spot-check as version not recorded (unpinned).
+  `cldr_rules_version()` returns
+  `"unpinned-hand-coded-plural-ordinal-grouping-currency-clock-vi-ref-cldr49"`,
+  and `cldr_rules_version_checked(requested)` accepts only that
+  exact string, returning an explicit error for any other
+  requested version. Currency exponents are declared display
+  fraction digits modelled on CLDR currency data (unpinned),
+  not ISO 4217 minor-unit exponents (IDR/IQD/COP/HUF differ).
+  No plural, ordinal, grouping, or exponent behaviour changed.
+  A fail-closed label gate (`cldr-label-gate.py`, wired into CI
+  and `ci-smoke.sh`) rejects unqualified CLDR claims (unpinned
+  qualification required in the same sentence) on the public
+  surfaces.
+- Accept-Language negotiation is fail-closed on a malformed weight:
+  a valid tag whose `q` is malformed (`q=0.0000`, `q=00`, `q=-0`,
+  `q=`, bare `;q`) or whose piece overflows the 16-parameter cap is
+  now rejected as if `q=0` instead of being skipped, so a readable
+  refusal is no longer dropped and then served through the default.
+  A malformed positive weight (`q=2`, `q=1.001`) likewise rejects
+  its tag; only an invalid tag is still skipped.
 - Audit fix: PO `#|` previous-entry lines can no longer corrupt
   the active entry — a `#|` continuation only extends a previous
   field, a plain continuation after `#|` is an error, duplicate
@@ -71,9 +199,11 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   follow language/region subtags (`en-US-u-nu-latn` stays US,
   `en-CA` is ISO order on a 12-hour clock) and the checked date
   formatters error on locales whose names they lack; Indian
-  grouping (`1,23,45,678`) applies to `en-IN` and the CLDR
-  languages carrying the pattern, with `kn-IN`/`ur-IN` staying
-  three-digit; CLDR ordinal categories (`ordinal_category`,
+  grouping (`1,23,45,678`) applies to `en-IN` and the languages
+  in the hand-coded list modelled on CLDR grouping data
+  (unpinned) carrying the pattern, with `kn-IN`/`ur-IN` staying
+  three-digit; ordinal categories modelled on CLDR (unpinned
+  hand-coded table; `ordinal_category`,
   `ordinal_categories`, `Translator.ordinal`) and the ICU
   `selectordinal` message subset (`format_selectordinal_message`,
   exact `=N` selectors, `#`, nesting, apostrophe quoting, explicit
@@ -114,10 +244,13 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   US-ASCII catalogs carrying high bytes are rejected, and
   `to_mo`/`to_po` rewrite the header charset to the UTF-8 they
   emit so Latin-1 catalogs round-trip.
-- Plural correctness against CLDR: hr/sr/bs and lv fractional counts
-  read the CLDR f/v operands (sr 1.1 is `one`, lv 1.11 is `zero`),
-  pt-PT has its own rule instead of folding into pt, vi follows
-  CLDR 49 (`one` below 1 and at 1), es/it/ca gain exact-million
+- Plural fixes in the hand-coded table modelled on CLDR
+  categories (unpinned): hr/sr/bs and lv fractional counts
+  read the f/v operands (CLDR terminology, unpinned; sr 1.1 is
+  `one`, lv 1.11 is `zero`), pt-PT has its own rule instead of
+  folding into pt, vi was hand-adjusted following CLDR 49 as a
+  reference (provenance, not a pin; `one` below 1 and at 1),
+  es/it/ca gain exact-million
   `many`, and `plural_category_decimal` reads representation-exact
   decimal text (en "1.0" is `other`, lv "0.110" is `other`).
   `Translator.plural` now picks the category and `{count}` format
@@ -153,7 +286,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   `format_date_long_checked`, `format_time_checked`,
   `format_number_checked`, `format_unix_datetime_utc`,
   `supported_date_locales`, zero-decimal currency list completed
-  against CLDR, ISO years zero-padded, `remove_entry` added.
+  in the hand-coded table modelled on CLDR currency data
+  (unpinned), ISO years zero-padded, `remove_entry` added.
 
 - Accept-Language negotiation treats `q=0` as an explicit rejection:
   a covered locale is never selected through a broader range, `*`,
@@ -162,8 +296,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   and full rejection returns `""`. Malformed qvalues are skipped
   instead of reading as weight 1, and related tags rank by
   closeness, script subtags included.
-- Plural categories follow the CLDR cardinal rules for every
-  supported language, with test vectors per language: `fr`/`pt`
+- Plural categories come from hand-coded rules modelled on CLDR
+  cardinal categories (unpinned) for every supported language
+  in the table, with characterization test vectors per language: `fr`/`pt`
   exact millions are `many`, `hr`/`sr`/`bs` end in `other`,
   fractional counts are `many` in `cs`/`sk`/`lt` and `few` in
   `ro`, and integer counts stay exact past 2^53.
@@ -187,7 +322,10 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
 
+- Tested with Blood 0.0.28.
+
 ## [0.2.0] - 2026-12-31
+
 
 ### Added
 
@@ -212,7 +350,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   form counts above the declared `nplurals` are parse errors,
   matching msgfmt.
 
+
 ## [0.1.0] - 2026-12-31
+
 
 ### Added
 
