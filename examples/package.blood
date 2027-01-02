@@ -1,7 +1,7 @@
 /// Runnable example for bloodstack_i18n; not part of the library.
 Package {
     name: "bloodstack_i18n_example"
-    version: "0.3.2"
+    version: "0.3.3"
     entry: "bloodstack_i18n.main"
     caps: [.Stdio]
     deps: [

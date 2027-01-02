@@ -1,7 +1,7 @@
 /// Internationalization for Blood with locale catalogs, fallback chains, plural rules, interpolation, and locale formatting.
 Package {
     name: "bloodstack_i18n"
-    version: "0.3.2"
+    version: "0.3.3"
     caps: []
     test_caps: [.Fs]
     deps: []
